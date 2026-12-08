@@ -1,0 +1,3166 @@
+import logging
+import random
+import re
+from datetime import datetime, timedelta, timezone
+import asyncio
+import io
+import html
+import json
+import os
+import time
+from pathlib import Path
+import requests
+import gc
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")  # tesseract একটাই থ্রেড ব্যবহার করবে
+import pytesseract
+from PIL import Image
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, constants
+from telegram.error import BadRequest
+from telegram.ext import (
+    Application,
+    ApplicationHandlerStop,
+    ExtBot,
+    CommandHandler,
+    ContextTypes,
+    CallbackQueryHandler,
+    MessageHandler,
+    filters,
+    ConversationHandler,
+)
+
+# --- "Query is too old" এরর ঠেকানো ---
+# বাটনে চাপার পর টেলিগ্রামের উত্তর দেওয়ার সময় (~১ মিনিট) পেরিয়ে গেলে query.answer() BadRequest দেয়।
+# আগে এতে পুরো হ্যান্ডলার থেমে যেত (সিগন্যাল/স্ক্রিনশট আসত না); এখন শুধু ওই এরর উপেক্ষা করে কাজ চলবে।
+from telegram import CallbackQuery as _CQ
+_orig_cq_answer = _CQ.answer
+
+
+async def _safe_cq_answer(self, *args, **kwargs):
+    try:
+        return await _orig_cq_answer(self, *args, **kwargs)
+    except BadRequest as e:
+        m = str(e).lower()
+        if "query is too old" in m or "query id is invalid" in m:
+            return None
+        raise
+
+
+_CQ.answer = _safe_cq_answer
+
+# টোকেন এবং সেটিংস
+# টোকেন ও API key কোডে না রেখে environment variable এ রাখুন:
+#   export BOT_TOKEN='...'   export CHART_API_KEY='...'
+TOKEN = os.getenv("BOT_TOKEN", "8142844054:AAHHuOmLZBUSAvezGmWWak0lU0M_FWm1xZY")
+STB_API_ERROR = "❌ STB API ERROR"
+CHART_API_KEY = os.getenv("CHART_API_KEY", "API-BBZX-7USF-DQC9-QUQE")
+
+# --- ব্রোকার সেটিংস ---
+# নতুন ব্রোকার যোগ করতে এখানে একটা এন্ট্রি বাড়ালেই হবে (বাটন নিজে থেকে তৈরি হয়)।
+#   candles = M1 ক্যান্ডেল API, ticks = টিক API, pro = নির্দিষ্ট তারিখের ক্যান্ডেল API (date=YYYY-MM-DD)
+_BT = "https://bangladeshitrader.com"
+BROKERS = {
+    "quotex": {"name": "Quotex", "emoji": "🔷",
+               "candles": f"{_BT}/chart/Qx.php", "ticks": None, "pro": None},
+    "binolla": {"name": "Binolla", "emoji": "🟨",
+                "candles": f"{_BT}/binolla/Binolla.php",
+                "ticks": f"{_BT}/binolla/Binolla_ticks.php",
+                "pro": f"{_BT}/binolla/Binollapro.php"},
+    "pocket": {"name": "Pocket Option", "emoji": "🟩",
+               "candles": f"{_BT}/pocketbroker/PocketBroker.php",
+               "ticks": f"{_BT}/pocketbroker/PocketBroker_ticks.php",
+               "pro": f"{_BT}/pocketbroker/PocketBrokerpro.php"},
+    "iq": {"name": "IQ Option", "emoji": "🟧",
+           "candles": f"{_BT}/iqoption/IQOption.php",
+           "ticks": f"{_BT}/iqoption/IQOption_ticks.php",
+           "pro": f"{_BT}/iqoption/IQOptionpro.php"},
+    "tradowix": {"name": "TradoWix", "emoji": "🟪",
+                 "candles": f"{_BT}/tradowix/Tradowix.php",
+                 "ticks": f"{_BT}/tradowix/Tradowix_ticks.php",
+                 "pro": f"{_BT}/tradowix/Tradowixpro.php"},
+    "olymp": {"name": "Olymp Trade", "emoji": "🟥",
+              "candles": f"{_BT}/olymptrade/OlympTrade.php",
+              "ticks": f"{_BT}/olymptrade/OlympTrade_ticks.php",
+              "pro": f"{_BT}/olymptrade/OlympTradepro.php"},
+}
+DEFAULT_BROKER = "quotex"
+# যেসব বাটন চাপলে আগে ব্রোকার জিজ্ঞেস করা হবে (ডাটা/API লাগে এমন ফিচার)
+BROKER_FEATURES = {
+    "checker": "🔍 CHECKER", "checker2": "⚡ CHECKER 2.0", "ai_signal": "🤖 AI SIGNAL",
+    "future_signal": "📈 REAL FUTURE", "otc_fs": "📊 OTC FUTURE SIGNAL",
+    "market_live": "📺 MARKET LIVE", "otc_live": "📡 OTC LIVE",
+    "candles": "🎨 CANDLE COLORS", "backtest": "🧪 BACKTEST", "trend": "📉 TREND FILTER",
+    "recent_trend": "🕒 RECENT TREND",
+}
+_BK = r"(?:bk:\w+:)?"        # বাটনের callback_data তে ব্রোকার-প্রিফিক্স (bk:binolla:checker)
+
+
+def get_broker(key) -> dict:
+    return BROKERS.get(key) or BROKERS[DEFAULT_BROKER]
+
+
+def cur_broker(context) -> str:
+    k = context.user_data.get("broker")
+    return k if k in BROKERS else DEFAULT_BROKER
+
+
+def broker_name(context) -> str:
+    return get_broker(cur_broker(context))["name"]
+
+
+def feature_of(data: str) -> str:
+    """'bk:binolla:checker' → 'checker'"""
+    import re as _re
+    return _re.sub(r"^bk:\w+:", "", data or "")
+WELCOME_PHOTO_URL = "https://i.postimg.cc/DZgDCh88/IMG-20260315-220023-111.jpg"
+# লগইনের পর Welcome মেসেজে এই ১৫ সেকেন্ডের ভিডিও যাবে (বট ফাইলের পাশেই welcome.mp4 রাখুন)
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+WELCOME_VIDEO_FILE = os.path.join(_BASE_DIR, "welcome.mp4")
+WELCOME_VIDEO_ID_FILE = os.path.join(_BASE_DIR, "welcome_video_id.json")   # একবার আপলোডের পর Telegram file_id এখানে জমা থাকে (পরেরবার দ্রুত যায়)
+
+# --- API সেটিংস (প্রয়োজনে এখানে বদলান) ---
+# API-র ক্যান্ডেল time স্ট্রিং UTC+0 হলে 0, UTC+6 হলে 6 দিন।
+# (Unix timestamp হলে এটি কোনো প্রভাব ফেলে না, কারণ timestamp সবসময় UTC।)
+API_UTC_OFFSET_HOURS = 0
+# API-র time যদি ক্যান্ডেলের CLOSE time হয় তাহলে False করুন (১ মিনিট পিছিয়ে ধরা হবে)
+API_CANDLE_TIME_IS_OPEN = True
+# True = Doji (open == close) লস/ব্যর্থ ধরা হবে, False = টাই (➖) দেখাবে
+DOJI_IS_LOSS = True
+# চেকারে সর্বোচ্চ কতটা M1 ক্যান্ডেল চাওয়া হবে (10080 = ৭ দিন)
+API_MAX_COUNT = 10080
+
+logging.basicConfig(level=logging.INFO)
+# httpx লগে বট টোকেন সহ পুরো URL ছাপা হয়, তাই এটি চুপ রাখা হলো
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+# States Definition
+LOGIN_USER, LOGIN_PASS = range(100, 102)
+START_TIME, END_TIME, DAYS_COUNT = range(3)
+AI_WAIT_PHOTO = 200
+CHECKER_WAIT_SIGNALS, CHECKER_WAIT_DATE, CHECKER_WAIT_TZ, CHECKER_WAIT_MTG = range(300, 304)
+
+
+# --- OCR ফাংশন (উন্নত: ক্রপ + বড় করা + ইনভার্ট + API পেয়ার লিস্টের সাথে মিলানো) ---
+_CCY = {
+    "USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD", "BDT", "MXN", "COP", "DZD", "INR", "PKR",
+    "TRY", "ZAR", "SGD", "HKD", "NOK", "SEK", "DKK", "PLN", "CNH", "CNY", "BRL", "ARS", "EGP", "IDR",
+    "NGN", "PHP", "THB", "VND", "SAR", "AED", "KES", "LBP", "RUB", "XAU", "XAG", "BTC", "ETH", "LTC",
+    "BNB", "ADA", "DOT", "SOL", "XRP", "DOG", "AVA", "TON", "MAT",
+}
+_OCR_ALIASES = {"GOLD": "XAUUSD", "SILVER": "XAGUSD", "BITCOIN": "BTCUSD", "ETHEREUM": "ETHUSD"}
+_OTC_RE = re.compile(r"(?<![A-Z0-9])[O0][T7I][C(G](?![A-Z0-9])")
+_PAIR_SLASH_RE = re.compile(r"(?<![A-Z])([A-Z0]{3})\s{0,2}[/\\|\-_]\s{0,2}([A-Z0]{3})(?![A-Z])")
+_PAIR_PLAIN_RE = re.compile(r"(?<![A-Z])([A-Z]{3})([A-Z]{3})(?![A-Z])")
+
+
+def _ocr_variants(img):
+    """স্ক্রিনশট থেকে OCR-এর জন্য একাধিক ক্রপ/প্রসেসড ছবি বানায় (পেয়ার নাম সাধারণত উপরে থাকে)।"""
+    from PIL import ImageOps, ImageFilter
+    img = img.convert("RGB")
+    w, h = img.size
+    regions = [
+        # Quotex মোবাইল: পেয়ার নাম নিচের ট্রেড প্যানেলে ("AUD/NZD (OTC) 92%")
+        ("bottom-panel", (0, int(h * 0.77), int(w * 0.85), int(h * 0.87))),
+        # Quotex ডেস্কটপ: ডান পাশের প্যানেলের উপরে ("EUR/JPY (OTC) 77%")
+        ("right-panel", (int(w * 0.88), int(h * 0.11), w, int(h * 0.24))),
+        ("top-left", (0, 0, int(w * 0.65), int(h * 0.22))),
+    ]
+    for name, box in regions:
+        crop = img.crop(box)
+        cw, ch = crop.size
+        scale = 3 if cw < 1000 else 2
+        # কম RAM: বড় করা ছবির সর্বোচ্চ প্রস্থ ১৪০০px ও মোট ১.৫ মেগাপিক্সেল
+        if cw * scale > 1400:
+            scale = max(1, 1400 // max(cw, 1))
+        while scale > 1 and (cw * scale) * (ch * scale) > 1_500_000:
+            scale -= 1
+        crop = crop.resize((max(1, cw * scale), max(1, ch * scale)), Image.BILINEAR)
+        gray = ImageOps.autocontrast(crop.convert("L"))
+        # গড় উজ্জ্বলতা কম হলে (ডার্ক থিম) ইনভার্ট — সাদা ব্যাকগ্রাউন্ডে কালো লেখা Tesseract-এ সবচেয়ে ভালো
+        from PIL import ImageStat
+        mean = ImageStat.Stat(gray).mean[0]
+        if mean < 128:
+            gray = ImageOps.invert(gray)
+        gray = gray.filter(ImageFilter.SHARPEN)
+        del crop
+        yield (name, gray)
+        binary = gray.point(lambda p: 255 if p > 140 else 0)
+        yield (name, binary)
+        del gray, binary
+        gc.collect()
+
+
+def _known_pairs():
+    """API থেকে পেয়ার লিস্ট: {BASE: {'real': 'EURUSD', 'otc': 'EURUSD_otc'}} (না পেলে খালি)।"""
+    try:
+        data = fetch_pairs_api()
+    except Exception:
+        return {}
+    known = {}
+    for p in data or []:
+        name = p.get("pair") if isinstance(p, dict) else str(p)
+        if not name:
+            continue
+        is_otc = name.lower().endswith("_otc")
+        base = (name[:-4] if is_otc else name).upper().replace("/", "").replace("-", "")
+        known.setdefault(base, {})["otc" if is_otc else "real"] = name
+    return known
+
+
+def _extract_candidates(text: str, known: dict):
+    """OCR টেক্সট থেকে (BASE, স্কোর) তালিকা।"""
+    up = text.upper()
+    found = {}
+
+    def add(base, score):
+        if len(base) < 5:
+            return
+        found[base] = max(found.get(base, 0), score)
+
+    for m in _PAIR_SLASH_RE.finditer(up):
+        a, b = m.group(1).replace("0", "O"), m.group(2).replace("0", "O")
+        if a in _CCY and b in _CCY and a != b:
+            add(a + b, 5)
+        elif (a + b) in known:
+            add(a + b, 4)
+    for m in _PAIR_PLAIN_RE.finditer(up):
+        a, b = m.group(1), m.group(2)
+        if a in _CCY and b in _CCY and a != b:
+            add(a + b, 4)
+        elif (a + b) in known:
+            add(a + b, 4)
+    for word, base in _OCR_ALIASES.items():
+        if re.search(r"(?<![A-Z])" + word + r"(?![A-Z])", up):
+            add(base, 3)
+    # API তালিকার ঠিক নাম সরাসরি লেখায় থাকলে (যেমন USCrude, UKBrent)
+    squashed = re.sub(r"[^A-Z0-9]", "", up)
+    for base in known:
+        if len(base) >= 6 and base in squashed:
+            add(base, 3)
+    return found
+
+
+# "AUD/NZD (OTC) 92%" / "EUR/JPY 90%" — পেয়ার নামের পাশে payout % থাকে; এটাই সবচেয়ে নির্ভরযোগ্য সূত্র
+_ANCHOR_RE = re.compile(
+    r"([A-Z0-9]{2,4})\s*[/\\|]\s*([A-Z0-9]{2,4})\s*(\(?\s*[O0][T7I][C(G]\s*\)?)?\s*\d{2,3}\s*%"
+)
+
+
+def _resolve_anchor(a: str, b: str, known: dict):
+    """OCR-এর পড়া দুই অংশ → সঠিক BASE (যেমন EURJPY)। না পারলে None।"""
+    import difflib
+    a2, b2 = a.replace("0", "O"), b.replace("0", "O")
+    joined = a2 + b2
+    if joined in known:
+        return joined
+    if a2 in _CCY and b2 in _CCY and a2 != b2 and not known:
+        return joined
+    if known:
+        close = difflib.get_close_matches(joined, list(known), n=1, cutoff=0.78)
+        if close:
+            return close[0]
+    return None
+
+
+def _anchored_matches(text: str, known: dict):
+    out = []
+    for m in _ANCHOR_RE.finditer(text.upper()):
+        base = _resolve_anchor(m.group(1), m.group(2), known)
+        if base:
+            out.append((base, bool(m.group(3))))
+    return out
+
+
+def get_pair_from_image(image_bytes):
+    """স্ক্রিনশট থেকে পেয়ার চেনে এবং বটের নামে ফেরত দেয় (যেমন EURUSD-OTC)। চিনতে না পারলে None।"""
+    try:
+        img = Image.open(io.BytesIO(bytes(image_bytes)))
+        img.load()
+        img.thumbnail((1280, 2560))  # খুব বড় স্ক্রিনশট ছোট করে RAM বাঁচায়
+    except Exception:
+        return None
+    known = _known_pairs()
+    votes, otc_votes, texts_seen = {}, 0, 0
+    anchored = {}
+    for _name, variant in _ocr_variants(img):
+        for psm in (6, 11):
+            try:
+                text = pytesseract.image_to_string(variant, config=f"--oem 3 --psm {psm}", timeout=10)
+            except Exception:
+                continue
+            if not text.strip():
+                continue
+            texts_seen += 1
+            for base, is_otc in _anchored_matches(text, known):
+                anchored[(base, is_otc)] = anchored.get((base, is_otc), 0) + 1
+            if anchored:
+                continue
+            cands = _extract_candidates(text, known)
+            has_otc = bool(_OTC_RE.search(text.upper()))
+            for base, sc in cands.items():
+                votes[base] = votes.get(base, 0) + sc + (2 if base in known else 0)
+            if cands and has_otc:
+                otc_votes += 1
+        # payout-সহ পেয়ার লাইন পেলেই থামি (আর ভারী OCR চালানোর দরকার নেই)
+        if anchored:
+            break
+        if votes:
+            top = max(votes.values())
+            if top >= 12:
+                break
+    if anchored:
+        (base, want_otc), _n = max(anchored.items(), key=lambda kv: kv[1])
+    elif not votes:
+        return None
+    else:
+        base = max(votes, key=votes.get)
+        want_otc = otc_votes > 0
+    if known and base in known:
+        opts = known[base]
+        if want_otc and "otc" in opts:
+            return bot_pair(opts["otc"])
+        if not want_otc and "real" in opts:
+            return bot_pair(opts["real"])
+        # যেটা আছে সেটাই
+        return bot_pair(opts.get("otc") or opts.get("real"))
+    if known:
+        # API তালিকার সাথে মিলিয়ে কাছাকাছি নাম খুঁজি (OCR-এর ছোট ভুল ঠিক করতে)
+        import difflib
+        close = difflib.get_close_matches(base, list(known), n=1, cutoff=0.84)
+        if close:
+            opts = known[close[0]]
+            key = "otc" if (want_otc and "otc" in opts) else ("real" if "real" in opts else "otc")
+            return bot_pair(opts[key])
+        return None
+    return None
+
+
+# --- পেয়ার ফরম্যাট নরমালাইজেশন ---
+def normalize_api_pair(pair_code: str) -> str:
+    cleaned = pair_code.strip().upper().replace("/", "")
+    cleaned = cleaned.replace("-OTC", "_otc").replace("_OTC", "_otc")
+    if cleaned.endswith("_otc"):
+        base = cleaned[:-4]
+        return f"{base}_otc"
+    return cleaned
+
+
+# =====================================================================
+#  PREMIUM EMOJI + রঙিন (styled) বাটন
+# =====================================================================
+# আপনার Telegram ID (বটে /myid লিখলে দেখাবে)। শুধু এই ID /setemoji ইত্যাদি কমান্ড চালাতে পারবে।
+OWNER_ID = int(os.getenv("OWNER_ID", "5470323876") or 5470323876)
+
+PREMIUM_EMOJI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "premium_emojis.json")
+
+# চাইলে এখানে হাতে লিখেও দিতে পারেন, যেমন: {"🤖": "5368324170671202286"}
+DEFAULT_PREMIUM_EMOJI = {}
+
+# বট চালু হলেই এই প্যাকগুলো থেকে Premium ইমোজি নিজে থেকে লোড হবে (t.me/addemoji/ এর পরের নাম)।
+# হাতে সেট করা বা আগে সেভ করা ইমোজি অগ্রাধিকার পায়, প্যাক শুধু বাকিগুলো পূরণ করে।
+AUTO_EMOJI_PACKS = ["QUOTEX_VIP_SIGNAL1_by_TgEmodziBot"]
+
+REMOVED_EMOJI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "removed_emojis.json")
+PREMIUM_EMOJI = {}      # {সাধারণ ইমোজি: premium custom_emoji_id}
+REMOVED_EMOJI = set()   # মালিক যেগুলো রিমুভ করেছেন — রিস্টার্টে প্যাক থেকে আবার অটো-লোড হবে না
+_EMOJI_RE = None
+_ICON_ORIG = {}         # বাটনের আসল লেবেল (fallback এর জন্য)
+_FE0F = "\ufe0f"
+
+# সোর্স ফাইলে ব্যবহৃত ইমোজি খোঁজার জন্য (আনুমানিক)
+_EMOJI_FIND = re.compile(
+    r"[\U0001F1E6-\U0001F1FF]{2}"
+    r"|[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B50\u2B55\u23E9-\u23FA\u231A\u231B\u2B1B\u2B1C]"
+    r"\ufe0f?(?:\u200d[\U0001F300-\U0001FAFF\u2600-\u27BF]\ufe0f?)*"
+)
+
+
+def _norm_emoji(e: str) -> str:
+    return e.replace(_FE0F, "").strip()
+
+
+def _rebuild_emoji_regex():
+    global _EMOJI_RE
+    keys = sorted(PREMIUM_EMOJI, key=len, reverse=True)
+    if not keys:
+        _EMOJI_RE = None
+        return
+    parts = ["".join(re.escape(ch) + _FE0F + "?" for ch in k) for k in keys]
+    _EMOJI_RE = re.compile("(" + "|".join(parts) + ")")
+
+
+def load_premium_emojis():
+    PREMIUM_EMOJI.clear()
+    PREMIUM_EMOJI.update({_norm_emoji(k): str(v) for k, v in DEFAULT_PREMIUM_EMOJI.items() if v})
+    try:
+        with open(PREMIUM_EMOJI_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        PREMIUM_EMOJI.update({_norm_emoji(k): str(v) for k, v in data.items() if v})
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logging.warning("premium_emojis.json পড়া যায়নি: %s", e)
+    _rebuild_emoji_regex()
+
+
+def save_premium_emojis():
+    with open(PREMIUM_EMOJI_FILE, "w", encoding="utf-8") as f:
+        json.dump(PREMIUM_EMOJI, f, ensure_ascii=False, indent=1)
+    _rebuild_emoji_regex()
+
+
+def load_removed_emojis():
+    REMOVED_EMOJI.clear()
+    try:
+        with open(REMOVED_EMOJI_FILE, encoding="utf-8") as f:
+            REMOVED_EMOJI.update(_norm_emoji(x) for x in json.load(f))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logging.warning("removed_emojis.json পড়া যায়নি: %s", e)
+
+
+def save_removed_emojis():
+    with open(REMOVED_EMOJI_FILE, "w", encoding="utf-8") as f:
+        json.dump(sorted(REMOVED_EMOJI), f, ensure_ascii=False, indent=1)
+
+
+# ---- টেক্সট: Markdown(**bold**, `code`) → HTML, তারপর ইমোজি → <tg-emoji> ----
+_CODE_SPLIT = re.compile(r"(<pre>.*?</pre>|<code>.*?</code>)", re.S)
+
+
+def md_to_html(text: str) -> str:
+    parts = re.split(r"(```.*?```|`[^`\n]*`)", text, flags=re.S)
+    out = []
+    for p in parts:
+        if len(p) >= 6 and p.startswith("```") and p.endswith("```"):
+            out.append("<pre>" + html.escape(p[3:-3].strip("\n"), quote=False) + "</pre>")
+        elif len(p) >= 2 and p.startswith("`") and p.endswith("`"):
+            out.append("<code>" + html.escape(p[1:-1], quote=False) + "</code>")
+        else:
+            e = html.escape(p, quote=False)
+            e = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", e, flags=re.S)
+            out.append(e)
+    return "".join(out)
+
+
+def apply_premium_emoji(html_text: str) -> str:
+    if not _EMOJI_RE:
+        return html_text
+    segs = _CODE_SPLIT.split(html_text)
+    for i in range(0, len(segs), 2):          # code/pre এর ভেতরে কাস্টম ইমোজি চলে না
+        segs[i] = _EMOJI_RE.sub(
+            lambda m: f'<tg-emoji emoji-id="{PREMIUM_EMOJI[_norm_emoji(m.group(0))]}">{m.group(0)}</tg-emoji>',
+            segs[i],
+        )
+    return "".join(segs)
+
+
+# ---- বাটন ----
+def _make_button(text, callback_data=None, url=None, style=None, icon_id=None):
+    base = {"callback_data": callback_data} if callback_data is not None else {"url": url}
+    extra = {}
+    if style:
+        extra["style"] = style                      # primary(নীল) / success(সবুজ) / danger(লাল)
+    if icon_id:
+        extra["icon_custom_emoji_id"] = icon_id
+    if not extra:
+        return InlineKeyboardButton(text, **base)
+    try:
+        return InlineKeyboardButton(text, **base, **extra)                 # নতুন PTB (22.7+)
+    except TypeError:
+        return InlineKeyboardButton(text, **base, api_kwargs=extra)       # পুরনো PTB
+
+
+def btn(label: str, callback_data=None, style=None, url=None):
+    """লেবেলের শুরুর ইমোজির Premium ভার্সন থাকলে সেটি বাটনের আইকন হয়, না থাকলে সাধারণ ইমোজি থাকে।"""
+    m = _EMOJI_RE.match(label) if _EMOJI_RE else None
+    if m:
+        icon_id = PREMIUM_EMOJI.get(_norm_emoji(m.group(0)))
+        text = label[m.end():].strip()
+        if icon_id and text:
+            _ICON_ORIG[(text, callback_data, url)] = label
+            return _make_button(text, callback_data, url, style, icon_id)
+    return _make_button(label, callback_data, url, style, None)
+
+
+def strip_button_icons(markup):
+    """Premium আইকন বাদ দিয়ে কিবোর্ড ফেরত দেয় (Telegram রিজেক্ট করলে fallback)। কিছু বদলাতে না হলে একই অবজেক্ট।"""
+    rows = getattr(markup, "inline_keyboard", None)
+    if not rows:
+        return markup
+    changed, new_rows = False, []
+    for row in rows:
+        new_row = []
+        for b in row:
+            api = dict(getattr(b, "api_kwargs", None) or {})
+            icon = getattr(b, "icon_custom_emoji_id", None) or api.get("icon_custom_emoji_id")
+            if icon:
+                changed = True
+                style = getattr(b, "style", None) or api.get("style")
+                label = _ICON_ORIG.get((b.text, b.callback_data, b.url), b.text)
+                new_row.append(_make_button(label, b.callback_data, b.url, style, None))
+            else:
+                new_row.append(b)
+        new_rows.append(new_row)
+    return InlineKeyboardMarkup(new_rows) if changed else markup
+
+
+# ---- সব মেসেজ/ক্যাপশনে স্বয়ংক্রিয় Premium ইমোজি ----
+class PremiumBot(ExtBot):
+    """send_message / send_photo / edit_message_text এর টেক্সটে ইমোজিকে Premium ইমোজিতে বদলায়।
+    Telegram রিজেক্ট করলে (যেমন ভুল ID) সাধারণ ইমোজি দিয়ে আবার পাঠায়, বট থামে না।"""
+
+    @staticmethod
+    def _premium_kwargs(kwargs, key):
+        txt = kwargs.get(key)
+        if not PREMIUM_EMOJI or not isinstance(txt, str):
+            return None
+        pm = kwargs.get("parse_mode")
+        pm = getattr(pm, "value", pm)
+        if pm not in (None, "Markdown"):          # MarkdownV2/HTML হলে হাত দেওয়া হয় না
+            return None
+        new = dict(kwargs)
+        new[key] = apply_premium_emoji(md_to_html(txt))
+        new["parse_mode"] = "HTML"
+        return new
+
+    async def _send(self, method, key, args, kwargs):
+        premium_kw = self._premium_kwargs(kwargs, key)
+        first = premium_kw if premium_kw is not None else kwargs
+        try:
+            return await method(*args, **first)
+        except BadRequest as e:
+            markup = kwargs.get("reply_markup")
+            stripped = strip_button_icons(markup) if markup is not None else None
+            if premium_kw is None and stripped is markup:
+                raise
+            logging.warning("Premium ইমোজি পাঠানো যায়নি (%s) — সাধারণ ইমোজি দিয়ে আবার পাঠানো হচ্ছে", e)
+            plain = dict(kwargs)
+            if markup is not None:
+                plain["reply_markup"] = stripped
+            ph = plain.get("photo")
+            if hasattr(ph, "seek"):          # প্রথম চেষ্টায় পড়া শেষ হওয়া BytesIO আবার শুরু থেকে
+                ph.seek(0)
+            return await method(*args, **plain)
+
+    async def send_message(self, *args, **kwargs):
+        return await self._send(super().send_message, "text", args, kwargs)
+
+    async def send_photo(self, *args, **kwargs):
+        return await self._send(super().send_photo, "caption", args, kwargs)
+
+    async def send_video(self, *args, **kwargs):
+        return await self._send(super().send_video, "caption", args, kwargs)
+
+    async def edit_message_text(self, *args, **kwargs):
+        return await self._send(super().edit_message_text, "text", args, kwargs)
+
+
+# ---- মালিকের কমান্ড: ইমোজি ID সংগ্রহ ----
+def _is_owner(update: Update) -> bool:
+    return bool(OWNER_ID) and update.effective_user is not None and update.effective_user.id == OWNER_ID
+
+
+async def _owner_only(update: Update) -> bool:
+    if _is_owner(update):
+        return True
+    await update.message.reply_text(
+        "⛔ এই কমান্ড শুধু বটের মালিকের জন্য।\n"
+        "ফাইলের OWNER_ID এ আপনার ID বসান (আপনার ID জানতে /myid লিখুন), তারপর বট রিস্টার্ট করুন।"
+    )
+    return False
+
+
+async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"আপনার Telegram ID: {update.effective_user.id}")
+
+
+async def cmd_setemoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    context.user_data.pop("emoji_remove", None)
+    context.user_data["emoji_capture"] = True
+    await update.message.reply_text(
+        "✨ এখন Premium ইমোজি পাঠান। একসাথে অনেকগুলো পাঠানো যাবে (প্রতিটি ইমোজি তার সাধারণ ইমোজির জায়গায় বসবে)।\n"
+        "শেষ হলে /done লিখুন।\n\n"
+        "➕ প্যাক থেকে একসাথে নিতে: /emojipack https://t.me/addemoji/প্যাকের_নাম\n"
+        "➖ রিমুভ করতে: /removeemoji  অথবা  /removepack প্যাকের_লিংক\n"
+        "📋 কোনটা সেট আছে/বাকি আছে দেখতে: /emojilist"
+    )
+
+
+async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    context.user_data.pop("emoji_capture", None)
+    context.user_data.pop("emoji_remove", None)
+    await update.message.reply_text(f"✅ শেষ। এখন মোট {len(PREMIUM_EMOJI)}টি Premium ইমোজি সেট আছে। নতুন মেসেজ ও মেনু থেকেই এগুলো দেখা যাবে।")
+
+
+async def capture_emoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if msg is None or not _is_owner(update):
+        return
+
+    # রিমুভ মোড: যে ইমোজি পাঠাবেন (সাধারণ বা Premium) সেটার Premium সেটিং মুছে যাবে
+    if context.user_data.get("emoji_remove"):
+        text = (msg.text or msg.caption or "")
+        keys = _keys_in_text(text)
+        st = msg.sticker
+        if st is not None and st.emoji and _norm_emoji(st.emoji) in PREMIUM_EMOJI:
+            keys.append(_norm_emoji(st.emoji))
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            await msg.reply_text("ℹ️ এই মেসেজে সেট করা কোনো ইমোজি পাইনি। যে ইমোজি রিমুভ করতে চান সেটা পাঠান, শেষ করতে /done লিখুন।")
+            return
+        _remove_keys(keys)
+        await msg.reply_text(f"🗑 {len(keys)}টি রিমুভ হয়েছে: " + " ".join(keys) + f"\n(বাকি আছে {len(PREMIUM_EMOJI)}টি) — আরও পাঠাতে পারেন, শেষ হলে /done")
+        return
+
+    if not context.user_data.get("emoji_capture"):
+        return
+
+    found = {}
+    st = msg.sticker
+    if st is not None and getattr(st, "custom_emoji_id", None) and st.emoji:
+        found[_norm_emoji(st.emoji)] = st.custom_emoji_id
+
+    ents = {}
+    try:
+        if msg.text:
+            ents.update(msg.parse_entities([MessageEntity.CUSTOM_EMOJI]))
+        if msg.caption:
+            ents.update(msg.parse_caption_entities([MessageEntity.CUSTOM_EMOJI]))
+    except Exception as e:
+        logging.warning("entity পড়া যায়নি: %s", e)
+    for ent, txt in ents.items():
+        if ent.custom_emoji_id and txt.strip():
+            found[_norm_emoji(txt)] = ent.custom_emoji_id
+
+    if not found:
+        await msg.reply_text("ℹ️ এই মেসেজে কোনো Premium ইমোজি পাইনি। Premium ইমোজি পাঠান, অথবা শেষ করতে /done লিখুন।")
+        return
+
+    PREMIUM_EMOJI.update(found)
+    if REMOVED_EMOJI.intersection(found):          # আগে রিমুভ করা থাকলে আবার অ্যাড করায় ব্ল্যাকলিস্ট থেকে সরে যাবে
+        REMOVED_EMOJI.difference_update(found)
+        save_removed_emojis()
+    save_premium_emojis()
+    await msg.reply_text(f"✅ {len(found)}টি ইমোজি সেভ হয়েছে: " + " ".join(found) + f"\n(মোট {len(PREMIUM_EMOJI)}টি)")
+
+
+async def add_pack_emojis(bot, pack_name: str, respect_removed: bool = False) -> int:
+    """প্যাকের প্রতিটি কাস্টম ইমোজির সাথে যুক্ত সাধারণ ইমোজির জায়গায় সেটি বসায়। নতুন কয়টি যোগ হলো তা ফেরত দেয়।
+    respect_removed=True (অটো-লোড) হলে মালিকের রিমুভ করা ইমোজি বাদ যায়; হাতে /emojipack দিলে সেগুলো আবার ফেরে।"""
+    sset = await bot.get_sticker_set(pack_name)
+    added = 0
+    unblocked = False
+    for st in sset.stickers:
+        if getattr(st, "custom_emoji_id", None) and st.emoji:
+            key = _norm_emoji(st.emoji)
+            if key in REMOVED_EMOJI:
+                if respect_removed:
+                    continue
+                REMOVED_EMOJI.discard(key)
+                unblocked = True
+            if key not in PREMIUM_EMOJI:
+                PREMIUM_EMOJI[key] = st.custom_emoji_id
+                added += 1
+    if unblocked:
+        save_removed_emojis()
+    return added
+
+
+def _keys_in_text(text: str):
+    """টেক্সটে থাকা সেট-করা ইমোজিগুলো (সাধারণ বা Premium — দুটোই একই অক্ষর) খুঁজে দেয়।"""
+    t = (text or "").replace(_FE0F, "")
+    found = []
+    for k in sorted(PREMIUM_EMOJI, key=len, reverse=True):
+        if k in t:
+            found.append(k)
+            t = t.replace(k, "")
+    return found
+
+
+def _remove_keys(keys):
+    """ইমোজিগুলো মুছে ফাইলে সেভ করে এবং ব্ল্যাকলিস্টে রাখে, যাতে রিস্টার্টে প্যাক থেকে আবার না আসে।"""
+    for k in keys:
+        PREMIUM_EMOJI.pop(k, None)
+        REMOVED_EMOJI.add(k)
+    save_premium_emojis()
+    save_removed_emojis()
+
+
+async def auto_load_emoji_packs(application):
+    """বট চালুর সময় AUTO_EMOJI_PACKS লোড করে।"""
+    changed = False
+    for name in AUTO_EMOJI_PACKS:
+        try:
+            n = await add_pack_emojis(application.bot, name, respect_removed=True)
+            changed = changed or n > 0
+            print(f"Premium প্যাক '{name}': নতুন {n}টি ইমোজি যোগ হয়েছে")
+        except Exception as e:
+            logging.warning("ইমোজি প্যাক '%s' লোড করা যায়নি: %s", name, e)
+    if changed:
+        save_premium_emojis()
+    print(f"মোট Premium ইমোজি সেট আছে: {len(PREMIUM_EMOJI)}টি")
+
+
+async def cmd_emojipack(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    name = (context.args[0] if context.args else "").strip().rstrip("/").split("/")[-1]
+    if not name:
+        await update.message.reply_text("ব্যবহার: /emojipack https://t.me/addemoji/প্যাকের_নাম")
+        return
+    try:
+        added = await add_pack_emojis(context.bot, name)
+    except Exception as e:
+        await update.message.reply_text(STB_API_ERROR)
+        return
+    save_premium_emojis()
+    await update.message.reply_text(f"✅ প্যাক থেকে {added}টি নতুন ইমোজি যোগ হয়েছে। মোট {len(PREMIUM_EMOJI)}টি।\nবাকি আছে কিনা দেখতে /emojilist")
+
+
+async def cmd_removeemoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/removeemoji 🤖 🔥  → সরাসরি রিমুভ।   শুধু /removeemoji → রিমুভ মোড (একটার পর একটা পাঠান, শেষে /done)।"""
+    if not await _owner_only(update):
+        return
+    args_text = " ".join(context.args or [])
+    if args_text.strip():
+        keys = _keys_in_text(args_text)
+        if not keys:
+            await update.message.reply_text("ℹ️ এই ইমোজিগুলো সেট করা নেই। কী কী সেট আছে দেখতে /emojilist")
+            return
+        _remove_keys(keys)
+        await update.message.reply_text(f"🗑 {len(keys)}টি রিমুভ হয়েছে: " + " ".join(keys) + f"\n(বাকি আছে {len(PREMIUM_EMOJI)}টি)")
+        return
+    context.user_data.pop("emoji_capture", None)
+    context.user_data["emoji_remove"] = True
+    await update.message.reply_text(
+        "🗑 রিমুভ মোড চালু। যে ইমোজির Premium ভার্সন মুছতে চান সেটি পাঠান (সাধারণ বা Premium যেকোনোটা, একসাথে অনেকগুলোও চলবে)।\n"
+        "শেষ হলে /done লিখুন।\n\n"
+        "প্যাকের সব ইমোজি একসাথে মুছতে: /removepack https://t.me/addemoji/প্যাকের_নাম\n"
+        "সব মুছতে: /clearemoji"
+    )
+
+
+async def cmd_removepack(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    name = (context.args[0] if context.args else "").strip().rstrip("/").split("/")[-1]
+    if not name:
+        await update.message.reply_text("ব্যবহার: /removepack https://t.me/addemoji/প্যাকের_নাম")
+        return
+    try:
+        sset = await context.bot.get_sticker_set(name)
+    except Exception as e:
+        await update.message.reply_text(STB_API_ERROR)
+        return
+    pack_ids = {}
+    for st in sset.stickers:
+        if getattr(st, "custom_emoji_id", None) and st.emoji:
+            pack_ids[_norm_emoji(st.emoji)] = st.custom_emoji_id
+    # শুধু সেই ইমোজিই মোছা হবে যেগুলোর বর্তমান সেটিং এই প্যাকেরই (অন্য প্যাক/হাতে সেট করাগুলো থাকবে)
+    keys = [k for k, v in pack_ids.items() if PREMIUM_EMOJI.get(k) == v]
+    if not keys:
+        await update.message.reply_text("ℹ️ এই প্যাকের কোনো ইমোজি এখন সেট নেই।")
+        return
+    _remove_keys(keys)
+    await update.message.reply_text(f"🗑 প্যাক থেকে {len(keys)}টি ইমোজি রিমুভ হয়েছে। বাকি আছে {len(PREMIUM_EMOJI)}টি।\nআবার যোগ করতে: /emojipack https://t.me/addemoji/{name}")
+
+
+def _emojis_used_in_bot():
+    try:
+        with open(os.path.abspath(__file__), encoding="utf-8") as f:
+            code = f.read()
+    except Exception:
+        return []
+    seen = []
+    for m in _EMOJI_FIND.finditer(code):
+        k = _norm_emoji(m.group(0))
+        if k and k not in seen:
+            seen.append(k)
+    return seen
+
+
+async def cmd_emojilist(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    used = _emojis_used_in_bot()
+    missing = [e for e in used if e not in PREMIUM_EMOJI]
+    text = f"📋 বটে ব্যবহৃত ইমোজি: {len(used)}টি | Premium সেট আছে: {len(used) - len(missing)}টি"
+    if PREMIUM_EMOJI:
+        text += f"\n\n✅ এখন সেট আছে ({len(PREMIUM_EMOJI)}টি):\n" + " ".join(PREMIUM_EMOJI)
+        text += "\n\n➖ রিমুভ করতে: /removeemoji"
+    if missing:
+        text += "\n\n❌ এগুলোর Premium ভার্সন এখনও নেই:\n" + " ".join(missing) + "\n\n/setemoji দিয়ে এগুলোর Premium ভার্সন পাঠান।"
+    else:
+        text += "\n\n🎉 সব ইমোজির Premium ভার্সন সেট আছে।"
+    await update.message.reply_text(text)
+
+
+async def cmd_clearemoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    REMOVED_EMOJI.update(PREMIUM_EMOJI)            # রিস্টার্টে প্যাক থেকে আবার ফিরে না আসার জন্য
+    PREMIUM_EMOJI.clear()
+    save_premium_emojis()
+    save_removed_emojis()
+    await update.message.reply_text("🗑 সব Premium ইমোজি মুছে ফেলা হয়েছে। বট এখন সাধারণ ইমোজি দেখাবে।")
+
+
+def bn_to_en(text: str) -> str:
+    """বাংলা সংখ্যা (১২৩) → ইংরেজি সংখ্যা (123)।"""
+    return (text or "").translate(str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789"))
+
+
+def bd_now() -> datetime:
+    """বাংলাদেশ সময় (UTC+6), সার্ভারের লোকাল টাইম যাই হোক।"""
+    return (datetime.now(timezone.utc) + timedelta(hours=6)).replace(tzinfo=None)
+
+
+def fmt_tz(tz_minutes: int) -> str:
+    sign = "+" if tz_minutes >= 0 else "-"
+    h, m = divmod(abs(tz_minutes), 60)
+    return f"UTC{sign}{h}:{m:02d}"
+
+
+def parse_tz_offset(text: str):
+    """'+6', '-3', 'UTC+5:30', '06:00' → মিনিট (int)। না বুঝলে None।"""
+    s = bn_to_en(text).strip().upper().replace("UTC", "").replace("GMT", "").replace(" ", "")
+    m = re.fullmatch(r"([+-]?)(\d{1,2})(?::?(\d{2}))?", s)
+    if not m:
+        return None
+    hours = int(m.group(2))
+    minutes = int(m.group(3) or 0)
+    if hours > 14 or minutes > 59:
+        return None
+    total = hours * 60 + minutes
+    return -total if m.group(1) == "-" else total
+
+
+def parse_user_date(text: str):
+    s = bn_to_en(text).strip()
+    for fmt in ("%d.%m.%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+_TIME_FORMATS = [
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+    "%d.%m.%Y %H:%M:%S",
+    "%d.%m.%Y %H:%M",
+    "%d/%m/%Y %H:%M:%S",
+    "%d/%m/%Y %H:%M",
+    "%H:%M:%S",
+    "%H:%M",
+]
+
+
+def candle_utc_datetime(raw_time):
+    """ক্যান্ডেলের OPEN time → timezone-aware UTC datetime (না বুঝলে None)।"""
+    if raw_time is None:
+        return None
+    s = str(raw_time).strip()
+    dt_utc = None
+
+    if isinstance(raw_time, (int, float)) or re.fullmatch(r"\d+(\.\d+)?", s):
+        ts = float(s)
+        if ts > 1e12:
+            ts /= 1000.0
+        dt_utc = datetime.fromtimestamp(ts, tz=timezone.utc)  # timestamp সবসময় UTC
+    else:
+        for fmt in _TIME_FORMATS:
+            try:
+                parsed = datetime.strptime(s, fmt)
+            except ValueError:
+                continue
+            if fmt in ("%H:%M:%S", "%H:%M"):
+                now_api = datetime.now(timezone.utc) + timedelta(hours=API_UTC_OFFSET_HOURS)
+                parsed = now_api.replace(
+                    hour=parsed.hour, minute=parsed.minute, second=parsed.second,
+                    microsecond=0, tzinfo=None,
+                )
+            dt_utc = parsed.replace(tzinfo=timezone.utc) - timedelta(hours=API_UTC_OFFSET_HOURS)
+            break
+
+    if dt_utc is None:
+        return None
+    if not API_CANDLE_TIME_IS_OPEN:
+        dt_utc -= timedelta(minutes=1)
+    return dt_utc
+
+
+def candle_local_datetime(raw_time, tz_minutes: int = 360):
+    """ক্যান্ডেলের সময় নির্দিষ্ট টাইম জোনে (naive datetime)। ডিফল্ট UTC+6।"""
+    dt = candle_utc_datetime(raw_time)
+    if dt is None:
+        return None
+    return (dt + timedelta(minutes=tz_minutes)).replace(tzinfo=None)
+
+
+def parse_candle_timestamp(raw_time):
+    """পুরনো কোডের জন্য: বাংলাদেশ সময় (UTC+6)।"""
+    return candle_local_datetime(raw_time, 360)
+
+
+def normalize_candle_order(raw_data: list) -> list:
+    """API ডাটা পুরনো থেকে নতুন (chronological) ক্রমে সাজায়।"""
+    if not raw_data or len(raw_data) < 2:
+        return list(raw_data or [])
+    t_first = parse_candle_timestamp(raw_data[0].get("time"))
+    t_last = parse_candle_timestamp(raw_data[-1].get("time"))
+    if t_first and t_last:
+        if t_first > t_last:
+            return list(reversed(raw_data))
+        return list(raw_data)
+    return list(reversed(raw_data))
+
+
+def candle_result(candle: dict, direction: str):
+    """True = জিত, False = হার, None = টাই (open == close)।"""
+    try:
+        o = float(candle["open"])
+        c = float(candle["close"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("bad candle data")
+    if c == o:
+        return None
+    is_call = direction.strip().upper() in ("CALL", "BUY", "UP")
+    return (c > o) if is_call else (c < o)
+
+
+def build_candle_map(candles: list) -> dict:
+    """{মিনিট-ইনডেক্স (epoch//60): (list index, candle)}"""
+    cmap = {}
+    for i, c in enumerate(candles):
+        dt = candle_utc_datetime(c.get("time"))
+        if dt is None:
+            continue
+        cmap[int(dt.timestamp()) // 60] = (i, c)
+    return cmap
+
+
+def evaluate_signal(cmap: dict, first_min, base_min: int, direction: str, mtg_steps: int, now_min: int):
+    """
+    return (status, step, attempted_minutes)
+    status: win | loss | tie | pending | gap | old
+    """
+    if first_min is not None and base_min < first_min:
+        return "old", None, []
+
+    attempted = []
+    for step in range(mtg_steps + 1):
+        m = base_min + step
+        if m >= now_min:                 # ক্যান্ডেল এখনো শেষ হয়নি
+            return "pending", None, attempted
+        entry = cmap.get(m)
+        if entry is None:                # API ডাটায় এই ক্যান্ডেল নেই
+            return "gap", None, attempted
+        attempted.append(m)
+        try:
+            res = candle_result(entry[1], direction)
+        except ValueError:
+            return "gap", None, attempted
+        if res is True:
+            return "win", step, attempted
+        if res is None and not DOJI_IS_LOSS:
+            return "tie", step, attempted
+    return "loss", None, attempted
+
+
+def _norm_candle(c):
+    """ব্রোকার API-র বিকল্প ফিল্ড নাম (o/h/l/c/t) → open/high/low/close/time।"""
+    if isinstance(c, dict):
+        for a, b in (("o", "open"), ("h", "high"), ("l", "low"), ("c", "close"),
+                     ("t", "time"), ("timestamp", "time"), ("epoch", "time")):
+            if a in c and b not in c:
+                c[b] = c[a]
+    return c
+
+
+def fetch_candles_by_date(pair_code: str, dates, broker: str):
+    """Pro API (date=YYYY-MM-DD) থেকে নির্দিষ্ট UTC তারিখগুলোর M1 ক্যান্ডেল জোড়া লাগিয়ে আনে।"""
+    url = get_broker(broker).get("pro")
+    if not url:
+        raise ValueError("no pro api")
+    out = {}
+    for d in dates:
+        r = requests.get(url, params={"timeframe": "M1", "pair": normalize_api_pair(pair_code),
+                                      "date": d, "key": CHART_API_KEY}, timeout=30)
+        r.raise_for_status()
+        p = r.json()
+        data = (p.get("data") or p.get("candles")) if isinstance(p, dict) else p
+        for c in data or []:
+            c = _norm_candle(c)
+            dt = candle_utc_datetime(c.get("time"))
+            if dt:
+                out[int(dt.timestamp())] = c
+    if not out:
+        raise ValueError("empty pro data")
+    return normalize_candle_order([out[k] for k in sorted(out)])
+
+
+def checker_candles(pair_code: str, sigs, count: int, mtg: int, broker: str):
+    """আজকের আগের তারিখ হলে Pro API (তারিখ অনুযায়ী), না পেলে/আজকের হলে count API।"""
+    first = min(x["base_min"] for x in sigs)
+    last = max(x["base_min"] for x in sigs) + mtg + 1
+    today_utc = datetime.now(timezone.utc).date()
+    d0 = datetime.fromtimestamp(first * 60, tz=timezone.utc).date()
+    d1 = datetime.fromtimestamp(last * 60, tz=timezone.utc).date()
+    if get_broker(broker).get("pro") and d0 < today_utc:
+        dates = [(d0 + timedelta(days=i)).isoformat() for i in range((d1 - d0).days + 1)]
+        try:
+            return fetch_candles_by_date(pair_code, dates, broker)
+        except Exception as e:
+            logging.warning("pro API ব্যর্থ (%s) — count API দিয়ে চেষ্টা", e)
+    return fetch_candles_for_checker(pair_code, count, broker)
+
+
+def fetch_candles_for_checker(pair_code: str, count: int, broker: str = DEFAULT_BROKER):
+    counts = [count] + [c for c in (5000, 2000, 1000) if c < count]
+    last_err = None
+    for c in counts:
+        try:
+            return fetch_candles_from_api(pair_code, "M1", c, broker)
+        except Exception as e:  # বড় count না নিলে ছোট count দিয়ে আবার চেষ্টা
+            last_err = e
+    raise last_err
+
+
+# --- API থেকে ক্যান্ডেল ডাটা আনা ---
+def fetch_candles_from_api(pair_code: str, timeframe: str = "M1", count: int = 150, broker: str = DEFAULT_BROKER):
+    api_pair = normalize_api_pair(pair_code)
+    params = {
+        "timeframe": timeframe,
+        "pair": api_pair,
+        "count": count,
+        "key": CHART_API_KEY,
+    }
+    resp = requests.get(get_broker(broker)["candles"], params=params, timeout=15)
+    resp.raise_for_status()
+    payload = resp.json()
+    if isinstance(payload, dict):
+        data = payload.get("data") or payload.get("candles")
+        if payload.get("success") is False or not data:
+            raise ValueError(payload.get("error") or f"API error code: {payload.get('code')}")
+    else:
+        data = payload
+    if not data:
+        raise ValueError("empty candle data")
+    return normalize_candle_order([_norm_candle(x) for x in data])
+
+
+# --- ক্যান্ডেল ডাটা থেকে সিগন্যাল বিশ্লেষণ ---
+# --- নতুন স্ট্র্যাটেজি: EMA7 / EMA21 / Support Zone / Resistance Zone / Rejection ---
+# ৫টির মধ্যে একই দিকে কমপক্ষে MIN_MATCH টি মিললে সিগন্যাল। সব সম্ভাব্য ফ্যাক্টর (৪টি) মিললে FULL MATCH।
+# (Support ও Resistance একসাথে একই দিকে হয় না, তাই একটি দিকের সর্বোচ্চ ফ্যাক্টর ৪টি: EMA7, EMA21, Zone, Rejection)
+MIN_MATCH = 2
+MAX_FACTORS = 4
+ZONE_LOOKBACK = 80       # জোন খুঁজতে কয়টি ক্যান্ডেল দেখা হবে
+ZONE_TOL_ATR = 0.6       # জোনের পুরুত্ব = ATR(14) এর এই গুণ
+REJ_WICK_RATIO = 0.5     # উইক ক্যান্ডেল রেঞ্জের কমপক্ষে এতটা হলে Rejection
+
+
+def _ema_series(vals, n):
+    k = 2 / (n + 1)
+    out = [vals[0]]
+    for v in vals[1:]:
+        out.append(v * k + out[-1] * (1 - k))
+    return out
+
+
+def _cluster_levels(points, tol):
+    """কাছাকাছি পিভট পয়েন্ট জোড়া লাগিয়ে জোন লেভেল; কমপক্ষে ২ বার ছুঁয়েছে এমন লেভেল রাখা হয়।"""
+    groups = []
+    for p in sorted(points):
+        if groups and p - groups[-1][-1] <= tol:
+            groups[-1].append(p)
+        else:
+            groups.append([p])
+    return [sum(g) / len(g) for g in groups if len(g) >= 2]
+
+
+def analyze_strategy(candles: list):
+    """return {'direction': 'CALL'/'PUT'/None, 'matched': [...], 'call': [...], 'put': [...], 'strong': bool}"""
+    res = {"direction": None, "matched": [], "call": [], "put": [], "strong": False}
+    rows = []
+    for c in candles:
+        try:
+            rows.append((float(c["open"]), float(c["high"]), float(c["low"]), float(c["close"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if len(rows) < 30:
+        return res
+    opens = [r[0] for r in rows]
+    highs = [r[1] for r in rows]
+    lows = [r[2] for r in rows]
+    closes = [r[3] for r in rows]
+    o, h, l, c = rows[-1]
+
+    votes = {}
+
+    # 1) EMA 7 : দাম EMA7-এর উপরে/নিচে এবং EMA7 ঢাল একদিকে
+    e7 = _ema_series(closes, 7)
+    e21 = _ema_series(closes, 21)
+    if c > e7[-1] and e7[-1] > e7[-2]:
+        votes["EMA7"] = "CALL"
+    elif c < e7[-1] and e7[-1] < e7[-2]:
+        votes["EMA7"] = "PUT"
+
+    # 2) EMA 21 : দাম EMA21-এর উপরে/নিচে এবং EMA7 ও EMA21 সেই দিকে সাজানো
+    if c > e21[-1] and e7[-1] > e21[-1]:
+        votes["EMA21"] = "CALL"
+    elif c < e21[-1] and e7[-1] < e21[-1]:
+        votes["EMA21"] = "PUT"
+
+    # 3/4) Support / Resistance Zone (সুইং পিভট ক্লাস্টার)
+    rng14 = [hh - ll for hh, ll in zip(highs[-15:-1], lows[-15:-1])]
+    atr = (sum(rng14) / len(rng14)) if rng14 else 0
+    tol = max(atr * ZONE_TOL_ATR, 1e-9)
+    base_h = highs[-ZONE_LOOKBACK - 1:-1]
+    base_l = lows[-ZONE_LOOKBACK - 1:-1]
+    k = 2
+    res_pts = [base_h[i] for i in range(k, len(base_h) - k) if base_h[i] == max(base_h[i - k:i + k + 1])]
+    sup_pts = [base_l[i] for i in range(k, len(base_l) - k) if base_l[i] == min(base_l[i - k:i + k + 1])]
+    sup_levels = _cluster_levels(sup_pts, tol)
+    res_levels = _cluster_levels(res_pts, tol)
+    at_sup = any(l <= lv + tol and l >= lv - tol and c >= lv - tol for lv in sup_levels)
+    at_res = any(h >= lv - tol and h <= lv + tol and c <= lv + tol for lv in res_levels)
+    if at_sup and not at_res:
+        votes["Support"] = "CALL"
+    elif at_res and not at_sup:
+        votes["Resistance"] = "PUT"
+
+    # 5) Rejection : লম্বা উইক (দাম ঠেলে ফেরত এসেছে)
+    full = h - l
+    if full > 0:
+        body = abs(c - o)
+        lower = min(o, c) - l
+        upper = h - max(o, c)
+        if lower >= full * REJ_WICK_RATIO and lower >= 2 * body and lower > upper:
+            votes["Rejection"] = "CALL"
+        elif upper >= full * REJ_WICK_RATIO and upper >= 2 * body and upper > lower:
+            votes["Rejection"] = "PUT"
+
+    res["call"] = [n for n, d in votes.items() if d == "CALL"]
+    res["put"] = [n for n, d in votes.items() if d == "PUT"]
+    if len(res["call"]) >= MIN_MATCH and len(res["call"]) > len(res["put"]):
+        res["direction"], res["matched"] = "CALL", res["call"]
+    elif len(res["put"]) >= MIN_MATCH and len(res["put"]) > len(res["call"]):
+        res["direction"], res["matched"] = "PUT", res["put"]
+    res["strong"] = res["direction"] is not None and len(res["matched"]) >= MAX_FACTORS
+    return res
+
+
+def analyze_signal_from_candles(candles: list):
+    """return (direction, info, call_votes, put_votes). direction = None হলে সিগন্যাল নেই।"""
+    r = analyze_strategy(candles)
+    if r["direction"] is None:
+        return None, "—", len(r["call"]), len(r["put"])
+    direction = "CALL 🟢" if r["direction"] == "CALL" else "PUT 🔴"
+    info = f"{len(r['matched'])}/{MAX_FACTORS} ({', '.join(r['matched'])})" + (" 🔥 FULL MATCH" if r["strong"] else "")
+    return direction, info, len(r["call"]), len(r["put"])
+
+
+async def _no_signal(context, chat_id, wait_msg, pair):
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=(f"⏸ **NO SIGNAL — `{pair}`**\n\n"
+              f"EMA7 / EMA21 / Support / Resistance / Rejection থেকে কমপক্ষে {MIN_MATCH}টি একদিকে মেলেনি।\n"
+              "একটু পরে আবার চেষ্টা করুন বা অন্য পেয়ার দিন।"),
+        parse_mode=constants.ParseMode.MARKDOWN,
+    )
+
+
+# --- ক্যান্ডেল ডাটা থেকে চার্ট (স্ক্রিনশট) জেনারেট ---
+CHART_WATERMARK = "STB OWNER"
+
+
+def _chart_clean_title(text: str) -> str:
+    """চার্টের ফন্টে যে ইমোজি দেখায় না (▯ হয়) সেগুলো সরিয়ে ▲/▼ বসায়।"""
+    text = text.replace("🟢", "▲").replace("🔴", "▼")
+    return re.sub(r"[\U00010000-\U0010FFFF\u2600-\u27BF\ufe0f]", "", text).strip()
+
+
+_FONT_CACHE = {}
+
+
+def _chart_font(size: int, bold: bool = False):
+    """হালকা ফন্ট লোডার: সিস্টেম ফন্ট পেলে সেটা, না পেলে Pillow-র বিল্ট-ইন ফন্ট।"""
+    from PIL import ImageFont
+    key = (size, bold)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+    names = (["DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "Arial Bold.ttf", "arialbd.ttf"] if bold
+             else ["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "Arial.ttf", "arial.ttf"])
+    font = None
+    for nm in names:
+        try:
+            font = ImageFont.truetype(nm, size)
+            break
+        except Exception:
+            continue
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=size)
+        except TypeError:
+            font = ImageFont.load_default()
+    _FONT_CACHE[key] = font
+    return font
+
+
+def generate_chart_image(candles: list, pair_label: str, title_suffix: str, highlight_idx=None, tz_minutes: int = 360) -> io.BytesIO:
+    """matplotlib/numpy ছাড়া শুধু Pillow দিয়ে চার্ট — খুব কম RAM ও CPU লাগে।"""
+    from PIL import ImageDraw
+
+    plot_candles = candles[-35:] if len(candles) > 35 else candles
+    offset = max(0, len(candles) - len(plot_candles))
+    if highlight_idx is None:
+        hl = set()
+    elif isinstance(highlight_idx, (list, set, tuple)):
+        hl = set(highlight_idx)
+    else:
+        hl = {highlight_idx}
+
+    W, H = 1040, 585
+    BG_TOP, BG_BOT = (11, 18, 38), (4, 6, 13)
+    GOLD, GREEN, RED = (245, 197, 66), (0, 230, 138), (255, 77, 109)
+
+    # --- গ্র্যাডিয়েন্ট ব্যাকগ্রাউন্ড ---
+    img = Image.new("RGBA", (W, H), BG_BOT + (255,))
+    d = ImageDraw.Draw(img)
+    for y in range(H):
+        t = y / (H - 1)
+        d.line([(0, y), (W, y)], fill=tuple(int(BG_TOP[i] + (BG_BOT[i] - BG_TOP[i]) * t) for i in range(3)) + (255,))
+
+    # --- ওয়াটারমার্ক (আলাদা স্বচ্ছ লেয়ারে) ---
+    def stamp(text, cx, cy, size, color, alpha, angle=22):
+        f = _chart_font(size, True)
+        tmp = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        td = ImageDraw.Draw(tmp)
+        bb = td.textbbox((0, 0), text, font=f)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        txt = Image.new("RGBA", (tw + 20, th + 20), (0, 0, 0, 0))
+        ImageDraw.Draw(txt).text((10 - bb[0], 10 - bb[1]), text, font=f, fill=color + (int(255 * alpha),))
+        txt = txt.rotate(angle, expand=True, resample=Image.BICUBIC)
+        tmp.alpha_composite(txt, (int(cx * W - txt.width / 2), int(cy * H - txt.height / 2)))
+        return tmp
+
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    layer = Image.alpha_composite(layer, stamp(CHART_WATERMARK, 0.5, 0.5, 118, GOLD, 0.11))
+    for (x, y) in [(0.17, 0.20), (0.83, 0.78), (0.17, 0.78), (0.83, 0.20)]:
+        layer = Image.alpha_composite(layer, stamp(CHART_WATERMARK, x, y, 28, (255, 255, 255), 0.05))
+    ld = ImageDraw.Draw(layer)
+    ld.rounded_rectangle([8, 7, W - 8, H - 7], radius=14, outline=GOLD + (190,), width=2)
+    img = Image.alpha_composite(img, layer)
+    d = ImageDraw.Draw(img)
+
+    # --- চার্ট এরিয়া ---
+    L, R_, T, B = int(W * 0.075), int(W * 0.915), int(H * 0.18), int(H * 0.88)
+    n = len(plot_candles)
+    lo = min(float(c["low"]) for c in plot_candles)
+    hi = max(float(c["high"]) for c in plot_candles)
+    pad = (hi - lo) * 0.10 or 1e-6
+    ymin, ymax = lo - pad, hi + pad
+
+    def px(i):
+        return L + (i + 1) / (n + 1) * (R_ - L)
+
+    def py(v):
+        return B - (v - ymin) / (ymax - ymin) * (B - T)
+
+    step_x = (R_ - L) / (n + 1)
+    f_small = _chart_font(11)
+
+    # গ্রিড + Y লেবেল
+    for k in range(5):
+        v = ymin + (ymax - ymin) * k / 4
+        y = py(v)
+        for x in range(L, R_, 8):
+            d.point((x, y), fill=(60, 72, 100, 255))
+        d.text((L - 6, y), f"{v:g}", font=f_small, fill=(139, 154, 184, 255), anchor="rm")
+
+    # X লেবেল
+    step = max(1, n // 6)
+    for i in range(0, n, step):
+        dt = candle_local_datetime(plot_candles[i].get("time"), tz_minutes)
+        lab = dt.strftime("%H:%M") if dt else str(plot_candles[i].get("time", i))[-5:]
+        d.text((px(i), B + 16), lab, font=f_small, fill=(139, 154, 184, 255), anchor="mm")
+
+    # হাইলাইট ব্যান্ড (স্বচ্ছ)
+    hl_layer = None
+    for idx in range(n):
+        if offset + idx in hl:
+            if hl_layer is None:
+                hl_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            ImageDraw.Draw(hl_layer).rectangle([px(idx) - step_x / 2, T, px(idx) + step_x / 2, B], fill=GOLD + (42,))
+    if hl_layer is not None:
+        img = Image.alpha_composite(img, hl_layer)
+        d = ImageDraw.Draw(img)
+
+    # ক্যান্ডেল
+    closes = []
+    half = max(2, step_x * 0.30)
+    for idx, c in enumerate(plot_candles):
+        o, h, l, cl = float(c["open"]), float(c["high"]), float(c["low"]), float(c["close"])
+        closes.append(cl)
+        col = GREEN if cl >= o else RED
+        x = px(idx)
+        d.line([(x, py(h)), (x, py(l))], fill=col + (255,), width=2)
+        y1, y2 = py(max(o, cl)), py(min(o, cl))
+        if y2 - y1 < 2:
+            y2 = y1 + 2
+        d.rectangle([x - half, y1, x + half, y2], fill=col + (255,))
+        if offset + idx in hl:
+            for yy in range(int(T), int(B), 10):
+                d.line([(x, yy), (x, yy + 5)], fill=GOLD + (255,), width=2)
+            my = py(h) - 14
+            d.polygon([(x - 7, my - 6), (x + 7, my - 6), (x, my + 6)], fill=GOLD + (255,), outline=(0, 0, 0, 255))
+
+    # EMA(8)
+    if n >= 8:
+        k_ = 2 / 9
+        ema = [closes[0]]
+        for v in closes[1:]:
+            ema.append(v * k_ + ema[-1] * (1 - k_))
+        pts = [(px(i), py(v)) for i, v in enumerate(ema)]
+        d.line(pts, fill=GOLD + (255,), width=3, joint="curve")
+
+    # শেষ প্রাইস লাইন ও ট্যাগ
+    last = closes[-1]
+    last_col = GREEN if last >= float(plot_candles[-1]["open"]) else RED
+    ly = py(last)
+    for x in range(L, R_, 10):
+        d.line([(x, ly), (x + 4, ly)], fill=last_col + (255,), width=1)
+    tag = f"{last:g}"
+    f_tag = _chart_font(12, True)
+    tb = d.textbbox((R_ + 6, ly), tag, font=f_tag, anchor="lm")
+    d.rounded_rectangle([tb[0] - 4, tb[1] - 3, tb[2] + 4, tb[3] + 3], radius=4, fill=last_col + (255,))
+    d.text((R_ + 6, ly), tag, font=f_tag, fill=(0, 0, 0, 255), anchor="lm")
+
+    # হেডার
+    suffix = _chart_clean_title(title_suffix)
+    d.text((int(W * 0.04), int(H * 0.075)), "SWIFT AI", font=_chart_font(22, True), fill=GOLD + (255,), anchor="lm")
+    d.text((int(W * 0.04), int(H * 0.132)), f"{pair_label}  |  M1  |  {fmt_tz(tz_minutes)}",
+           font=_chart_font(14), fill=(184, 196, 222, 255), anchor="lm")
+    f_suf = _chart_font(16, True)
+    sb = d.textbbox((int(W * 0.96), int(H * 0.085)), suffix, font=f_suf, anchor="rm")
+    d.rounded_rectangle([sb[0] - 12, sb[1] - 8, sb[2] + 12, sb[3] + 8], radius=10, fill=(20, 32, 63, 255), outline=GOLD + (255,), width=1)
+    d.text((int(W * 0.96), int(H * 0.085)), suffix, font=f_suf, fill=(255, 255, 255, 255), anchor="rm")
+
+    # ফুটার
+    d.text((int(W * 0.96), int(H * 0.955)), CHART_WATERMARK, font=_chart_font(13, True), fill=GOLD + (220,), anchor="rm")
+    d.text((int(W * 0.04), int(H * 0.955)), "swift ai  |  live api chart", font=_chart_font(11), fill=(107, 122, 153, 255), anchor="lm")
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PNG", compress_level=3)
+    buf.seek(0)
+    return buf
+
+
+# --- সিগন্যাল লাইন পার্সার (যেকোনো ফরম্যাটে entry time, pair name, direction) ---
+CURRENCY_CODES = {
+    "AUD", "CAD", "CHF", "JPY", "USD", "EUR", "GBP", "NZD", "SGD", "BRL", "ARS", "BDT",
+    "COP", "DZD", "EGP", "IDR", "INR", "MXN", "NGN", "PHP", "PKR", "TRY", "ZAR", "XAU", "XAG",
+}
+SPECIAL_SYMBOLS = {
+    "AXP", "BA", "FB", "INTC", "JNJ", "MCD", "MSFT", "PFE",
+    "AXJAUD", "CHIA50", "DJIUSD", "F40EUR", "FTSGBP", "HSIHKD", "IBXEUR", "JPXJPY",
+    "NDXUSD", "STXEUR", "UKBRENT", "USCRUDE",
+}
+TIME_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)")
+DIR_RE = re.compile(r"\b(CALL|PUT|BUY|SELL|UP|DOWN)\b", re.IGNORECASE)
+
+
+def _is_symbol(tok: str) -> bool:
+    if tok in SPECIAL_SYMBOLS:
+        return True
+    if len(tok) == 6 and tok[:3] in CURRENCY_CODES and tok[3:] in CURRENCY_CODES:
+        return True                                   # ফরেক্স/মেটাল (EURUSD, XAUUSD)
+    if len(tok) == 6 and tok.endswith("USD") and tok[:3].isalpha():
+        return True                                   # ক্রিপ্টো (BTCUSD, ETHUSD)
+    return False
+
+
+def _extract_symbol(line_upper: str):
+    s = re.sub(r"(?<=[A-Z])\s*/\s*(?=[A-Z])", "", line_upper)   # EUR/USD → EURUSD
+    is_otc = "OTC" in s
+    for tok in re.findall(r"[A-Z0-9]+", s):
+        base = tok[:-3] if (tok.endswith("OTC") and len(tok) > 3) else tok   # EURUSDOTC
+        if _is_symbol(base):
+            return base + ("-OTC" if is_otc else "")
+    return None
+
+
+def parse_signal_lines(raw_text: str):
+    """
+    return (parsed, skipped)
+    parsed: [{entry_time, pair, direction, raw}]
+    skipped: সিগন্যালের মতো দেখতে কিন্তু বোঝা যায়নি এমন লাইন
+    """
+    parsed, skipped = [], []
+
+    for line in bn_to_en(raw_text).splitlines():
+        clean_line = line.strip()
+        if not clean_line:
+            continue
+
+        t_match = TIME_RE.search(clean_line)
+        if not t_match:
+            continue
+
+        d_match = DIR_RE.search(clean_line)
+        direction = None
+        if d_match:
+            direction = "CALL" if d_match.group(1).upper() in ("CALL", "BUY", "UP") else "PUT"
+        elif any(e in clean_line for e in ("🟢", "🔼", "⬆")):
+            direction = "CALL"
+        elif any(e in clean_line for e in ("🔴", "🔽", "⬇")):
+            direction = "PUT"
+
+        pair = _extract_symbol(clean_line.upper())
+
+        if direction and pair:
+            parsed.append({
+                "entry_time": f"{int(t_match.group(1)):02d}:{t_match.group(2)}",
+                "pair": pair,
+                "direction": direction,
+                "raw": clean_line,
+            })
+        elif direction or pair:
+            skipped.append(clean_line)
+
+    return parsed, skipped
+
+
+# --- KEYBOARDS ---
+def main_menu_keyboard():
+    # Telegram বাটনে মাত্র ৪টা লুক দেয়: primary(নীল), success(সবুজ), danger(লাল), আর None(ডিফল্ট/ধূসর)।
+    # ২০টা আলাদা রং Telegram-এ সম্ভব নয়, তাই কাজ অনুযায়ী এই ৪ লুক ভাগ করে দেওয়া হয়েছে।
+    B, G, R, N = "primary", "success", "danger", None
+    keyboard = [
+        [btn("CHECKER", "checker", G), btn("CHECKER 2.0", "checker2", G)],
+        [btn("🤖 AI SIGNAL", "ai_signal", B), btn("📈 REAL FUTURE", "future_signal", B)],
+        [btn("📊 OTC FUTURE SIGNAL", "otc_fs", B), btn("🎁 PREMIUM EMOJI", "emoji", G)],
+        [btn("📺 MARKET LIVE", "market_live", R), btn("📡 OTC LIVE", "otc_live", R)],
+        [btn("💰 LIVE PAYOUTS", "payouts", G), btn("🎨 CANDLE COLORS", "candles", N)],
+        [btn("🧪 BACKTEST", "backtest", N), btn("📉 TREND FILTER", "trend", N)],
+        [btn("🕒 RECENT TREND", "recent_trend", N), btn("📋 PAIR LIST", "pair_list", B)],
+        [btn("📰 NEWS", "news", B), btn("🚫 NEWS FILTER", "news_filter", R)],
+        [btn("♻️ SWAP C/P", "swap", G), btn("📝 FORMATTER", "formatter", N)],
+        [btn("⏰ TIME CONVERTER", "time_conv", N), btn("✍️ TEXT FONT", "text_font", G)],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+def loss_candle_keyboard():
+    return InlineKeyboardMarkup([
+        [btn("📉 LOSS CANDLES", "show_loss_candles", "danger")]
+    ])
+
+
+# --- LOGIN LOGIC ---
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🔐 **Authentication Required**\n\nPlease enter your **Username**:")
+    return LOGIN_USER
+
+
+async def process_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.text == "SWIFT AI":
+        await update.message.reply_text("✅ Username accepted. Now enter your **Password**:")
+        return LOGIN_PASS
+    else:
+        await update.message.reply_text("❌ Invalid Username! Access Denied.")
+        return ConversationHandler.END
+
+
+def _load_welcome_video_id():
+    try:
+        with open(WELCOME_VIDEO_ID_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        # ভিডিও ফাইল বদলালে (সাইজ/সময় আলাদা হলে) পুরনো file_id বাতিল
+        if data.get("sig") == _welcome_video_sig():
+            return data.get("file_id")
+    except Exception:
+        pass
+    return None
+
+
+def _welcome_video_sig():
+    try:
+        st = os.stat(WELCOME_VIDEO_FILE)
+        return f"{st.st_size}-{int(st.st_mtime)}"
+    except OSError:
+        return None
+
+
+async def send_welcome_video(update: Update, caption: str):
+    """Welcome মেসেজে ১৫ সেকেন্ডের ভিডিও পাঠায়। প্রথমবার ফাইল আপলোড হয়, পরে file_id দিয়ে।
+    ভিডিও ফাইল না পেলে আগের মতো ফটো পাঠায়।"""
+    markup = main_menu_keyboard()
+    md = constants.ParseMode.MARKDOWN
+    if not os.path.exists(WELCOME_VIDEO_FILE):
+        logging.warning("welcome.mp4 পাওয়া যায়নি (%s) — ফটো পাঠানো হচ্ছে", WELCOME_VIDEO_FILE)
+        await update.message.reply_photo(photo=WELCOME_PHOTO_URL, caption=caption, reply_markup=markup, parse_mode=md)
+        return
+
+    file_id = _load_welcome_video_id()
+    if file_id:
+        try:
+            await update.message.reply_video(video=file_id, caption=caption, reply_markup=markup,
+                                             parse_mode=md, supports_streaming=True)
+            return
+        except BadRequest as e:
+            logging.warning("সেভ করা video file_id কাজ করেনি (%s) — ফাইল থেকে আবার আপলোড", e)
+
+    sent = await update.message.reply_video(
+        video=Path(WELCOME_VIDEO_FILE), caption=caption, reply_markup=markup, parse_mode=md,
+        supports_streaming=True, width=1080, height=1300, duration=15,
+        read_timeout=120, write_timeout=120, connect_timeout=30,
+    )
+    try:
+        vid = sent.video.file_id if sent.video else None
+        if vid:
+            with open(WELCOME_VIDEO_ID_FILE, "w", encoding="utf-8") as f:
+                json.dump({"sig": _welcome_video_sig(), "file_id": vid}, f)
+    except Exception as e:
+        logging.warning("video file_id সেভ করা যায়নি: %s", e)
+
+
+async def process_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.text == "SWIFT_TOP1":
+        welcome_text = (
+            "👋 **Welcome to SWIFT AI!**\n\n"
+            "🔓 **Login Successful!**\n"
+            "📢 **NEWS:** 🔔 SWIFT Bot is Active\n"
+            "🔥 **HOT:** 1 Min Strategy\n\n"
+            "💼 Select a feature to continue."
+        )
+        await send_welcome_video(update, welcome_text)
+        return ConversationHandler.END
+    else:
+        await update.message.reply_text("❌ Wrong Password! Access Denied.")
+        return ConversationHandler.END
+
+
+# --- CHECKER HANDLER (ANY FORMAT + 1 STEP MTG + LOSS CANDLE) ---
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("chk", None)
+    if update.message:
+        await update.message.reply_text("❌ বাতিল করা হয়েছে।")
+    return ConversationHandler.END
+
+
+def _chk_date_keyboard():
+    today = bd_now().date()
+    labels = ["Today", "Yesterday", "2 days ago", "3 days ago"]
+    buttons = []
+    for i, label in enumerate(labels):
+        d = today - timedelta(days=i)
+        buttons.append(btn(f"{label} ({d.strftime('%d.%m.%Y')})", f"chk_date:{d.isoformat()}", "primary"))
+    return InlineKeyboardMarkup([buttons[:2], buttons[2:]])
+
+
+def _chk_tz_keyboard():
+    opts = [("🇧🇩 UTC+6", 360), ("UTC+0", 0), ("🇮🇳 UTC+5:30", 330),
+            ("🇵🇰 UTC+5", 300), ("🇧🇷 UTC-3", -180), ("UTC+3", 180)]
+    btns = [btn(label, f"chk_tz:{v}", "primary") for label, v in opts]
+    return InlineKeyboardMarkup([btns[0:2], btns[2:4], btns[4:6]])
+
+
+def _chk_mtg_keyboard():
+    btns = [btn("0 (Direct)" if n == 0 else f"{n} Step", f"chk_mtg:{n}", "success" if n == 0 else "primary")
+            for n in range(6)]
+    return InlineKeyboardMarkup([btns[0:3], btns[3:6]])
+
+
+async def _ask_tz(chat_id, context):
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=("🌐 Which time zone are the signal times in?\n"
+              "(Both signal times and results will use this time zone)\n\n"
+              "Tap a button or type it, e.g. +6, -3, +5:30"),
+        reply_markup=_chk_tz_keyboard(),
+    )
+
+
+async def _ask_mtg(chat_id, context):
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text="🎯 Up to how many MTG steps should the result check?\n(0 = Direct only)\n\nTap a button or type a number (0-10)",
+        reply_markup=_chk_mtg_keyboard(),
+    )
+
+
+SESSION_ENDED = "⌛ Session expired. Please press CHECKER again."
+
+
+# --- CHECKER HANDLER: সিগন্যাল লিস্ট → তারিখ → টাইম জোন → MTG স্টেপ → রেজাল্ট ---
+async def checker_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data.pop("chk", None)
+    msg = (
+        "🔍 **SIGNAL CHECKER**\n\n"
+        "First, send your signal list (Entry Time, Pair, Direction). Any format works:\n"
+        "• `M1;EURUSD-OTC;03:20;CALL`\n"
+        "• `03:22 USDBDT-OTC PUT`\n"
+        "• `EURJPY - 03:25 - CALL`\n\n"
+        "Then I will ask: Date, Time Zone, MTG Steps.\n"
+        "Send /cancel to cancel."
+    )
+    await context.bot.send_message(chat_id=update.effective_chat.id, text=msg, parse_mode=constants.ParseMode.MARKDOWN)
+    return CHECKER_WAIT_SIGNALS
+
+
+async def checker_receive_signals(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    parsed, skipped = parse_signal_lines(update.message.text or "")
+    if not parsed:
+        await update.message.reply_text(
+            "❌ No valid signals found. Please send Entry Time, Pair and Direction (CALL/PUT)."
+        )
+        return CHECKER_WAIT_SIGNALS
+
+    context.user_data["chk"] = {"signals": parsed}
+    note = f"✅ {len(parsed)} signals found."
+    if skipped:
+        note += f"\n⚠️ {len(skipped)} lines could not be understood and were skipped:\n" + "\n".join(f"• {ln[:60]}" for ln in skipped[:5])
+    await update.message.reply_text(note)
+    await update.message.reply_text(
+        "📅 Which day do you want to check?\nTap a button or type a date (e.g. 25.11.2026)",
+        reply_markup=_chk_date_keyboard(),
+    )
+    return CHECKER_WAIT_DATE
+
+
+async def checker_date_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chk = context.user_data.get("chk")
+    if not chk:
+        await query.edit_message_text(SESSION_ENDED)
+        return ConversationHandler.END
+    d = datetime.strptime(query.data.split(":", 1)[1], "%Y-%m-%d").date()
+    chk["date"] = d
+    await query.edit_message_text(f"📅 Date: {d.strftime('%d.%m.%Y')}")
+    await _ask_tz(update.effective_chat.id, context)
+    return CHECKER_WAIT_TZ
+
+
+async def checker_date_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chk = context.user_data.get("chk")
+    if not chk:
+        await update.message.reply_text(SESSION_ENDED)
+        return ConversationHandler.END
+    d = parse_user_date(update.message.text or "")
+    if d is None:
+        await update.message.reply_text("❌ Invalid date. Please use DD.MM.YYYY (e.g. 25.11.2026)")
+        return CHECKER_WAIT_DATE
+    if d > bd_now().date() + timedelta(days=1):
+        await update.message.reply_text("❌ Results for a future date cannot be checked. Please enter another date.")
+        return CHECKER_WAIT_DATE
+    chk["date"] = d
+    await update.message.reply_text(f"📅 Date: {d.strftime('%d.%m.%Y')}")
+    await _ask_tz(update.effective_chat.id, context)
+    return CHECKER_WAIT_TZ
+
+
+async def checker_tz_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chk = context.user_data.get("chk")
+    if not chk:
+        await query.edit_message_text(SESSION_ENDED)
+        return ConversationHandler.END
+    tz = int(query.data.split(":", 1)[1])
+    chk["tz"] = tz
+    await query.edit_message_text(f"🌐 Time Zone: {fmt_tz(tz)}")
+    await _ask_mtg(update.effective_chat.id, context)
+    return CHECKER_WAIT_MTG
+
+
+async def checker_tz_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chk = context.user_data.get("chk")
+    if not chk:
+        await update.message.reply_text(SESSION_ENDED)
+        return ConversationHandler.END
+    tz = parse_tz_offset(update.message.text or "")
+    if tz is None:
+        await update.message.reply_text("❌ Invalid time zone. Example: +6, -3, +5:30")
+        return CHECKER_WAIT_TZ
+    chk["tz"] = tz
+    await update.message.reply_text(f"🌐 Time Zone: {fmt_tz(tz)}")
+    await _ask_mtg(update.effective_chat.id, context)
+    return CHECKER_WAIT_MTG
+
+
+async def checker_mtg_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chk = context.user_data.get("chk")
+    if not chk:
+        await query.edit_message_text(SESSION_ENDED)
+        return ConversationHandler.END
+    n = int(query.data.split(":", 1)[1])
+    chk["mtg"] = n
+    await query.edit_message_text(f"🎯 MTG: {'Direct only' if n == 0 else str(n) + ' Step'}")
+    await run_checker(update.effective_chat.id, context)
+    return ConversationHandler.END
+
+
+async def checker_mtg_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chk = context.user_data.get("chk")
+    if not chk:
+        await update.message.reply_text(SESSION_ENDED)
+        return ConversationHandler.END
+    s = bn_to_en(update.message.text or "").strip()
+    if not s.isdigit() or int(s) > 10:
+        await update.message.reply_text("❌ Please enter a number from 0 to 10.")
+        return CHECKER_WAIT_MTG
+    chk["mtg"] = int(s)
+    await run_checker(update.effective_chat.id, context)
+    return ConversationHandler.END
+
+
+async def run_checker(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
+    chk = context.user_data.get("chk") or {}
+    signals = chk.get("signals") or []
+    date_, tz, mtg = chk.get("date"), chk.get("tz"), chk.get("mtg")
+    if not signals or date_ is None or tz is None or mtg is None:
+        await context.bot.send_message(chat_id=chat_id, text=SESSION_ENDED)
+        return
+
+    wait_msg = await context.bot.send_message(
+        chat_id=chat_id, text=f"⏳ Fetching API data and checking {len(signals)} signals...")
+
+    tz_delta = timedelta(minutes=tz)
+    now_min = int(time.time() // 60)
+
+    # সিগন্যালের সময় → UTC মিনিট (রাত ১২টা পার হলে পরের দিন ধরা হয়)
+    prev_mins, day_shift = None, 0
+    for sig in signals:
+        hh, mm = (int(x) for x in sig["entry_time"].split(":"))
+        mins = hh * 60 + mm
+        if prev_mins is not None and mins < prev_mins - 360:
+            day_shift += 1
+        prev_mins = mins
+        local_dt = datetime(date_.year, date_.month, date_.day, hh, mm) + timedelta(days=day_shift)
+        utc_dt = (local_dt - tz_delta).replace(tzinfo=timezone.utc)
+        sig["base_min"] = int(utc_dt.timestamp() // 60)
+
+    # প্রতি পেয়ারের জন্য একবার ডাটা আনা (যতটা পিছনের ক্যান্ডেল দরকার ততটা)
+    by_pair = {}
+    for sig in signals:
+        by_pair.setdefault(sig["pair"], []).append(sig)
+
+    data = {}
+    for pair, sigs in by_pair.items():
+        earliest = min(s["base_min"] for s in sigs)
+        count = min(max(now_min - earliest + mtg + 10, 60), API_MAX_COUNT)
+        try:
+            candles = await asyncio.to_thread(checker_candles, pair, sigs, count, mtg, cur_broker(context))
+            cmap = build_candle_map(candles)
+            if not cmap:
+                raise ValueError("no candle data")
+            data[pair] = {"candles": candles, "cmap": cmap, "first_min": min(cmap)}
+        except Exception as e:
+            data[pair] = e
+
+    stats = {"direct": 0, "mtg": {k: 0 for k in range(1, mtg + 1)},
+             "loss": 0, "tie": 0, "pending": 0, "error": 0}
+    lines, loss_entries = [], []
+
+    for sig in signals:
+        label = f"`{sig['entry_time']}` | `{sig['pair']}` | `{sig['direction']}` |"
+        info = data[sig["pair"]]
+        if isinstance(info, Exception):
+            lines.append(f"{label} ❌ STB API ERROR")
+            stats["error"] += 1
+            continue
+
+        status, step, attempted = evaluate_signal(
+            info["cmap"], info["first_min"], sig["base_min"], sig["direction"], mtg, now_min)
+
+        if status == "win":
+            if step == 0:
+                stats["direct"] += 1
+                lines.append(f"{label} **✅**")
+            else:
+                stats["mtg"][step] += 1
+                lines.append(f"{label} **✅{step}**")
+        elif status == "loss":
+            stats["loss"] += 1
+            lines.append(f"{label} **❌**")
+            idxs = [info["cmap"][m][0] for m in attempted]
+            lo = max(0, min(idxs) - 20)
+            hi = min(len(info["candles"]), max(idxs) + 9)
+            loss_entries.append({
+                "pair": sig["pair"],
+                "entry_time": sig["entry_time"],
+                "direction": sig["direction"],
+                "window": info["candles"][lo:hi],
+                "hl": [i - lo for i in idxs],
+                "tz": tz,
+                "date": date_.strftime("%d.%m.%Y"),
+            })
+        elif status == "tie":
+            stats["tie"] += 1
+            lines.append(f"{label} **➖** (Tie)")
+        elif status == "pending":
+            stats["pending"] += 1
+            lines.append(f"{label} ⏳ Pending")
+        elif status == "old":
+            stats["error"] += 1
+            lines.append(f"{label} ❌ STB API ERROR")
+        else:  # gap
+            stats["error"] += 1
+            lines.append(f"{label} ❌ STB API ERROR")
+
+    context.user_data["last_loss_entries"] = loss_entries
+    context.user_data.pop("chk", None)
+
+    wins = stats["direct"] + sum(stats["mtg"].values())
+    checked = wins + stats["loss"]
+    rate = f"{wins / checked * 100:.1f}%" if checked else "N/A"
+    parts = [f"✅ Direct: `{stats['direct']}`"]
+    parts += [f"✅{k}: `{v}`" for k, v in stats["mtg"].items()]
+    parts.append(f"❌ Loss: `{stats['loss']}`")
+    if stats["tie"]:
+        parts.append(f"➖ Tie: `{stats['tie']}`")
+    if stats["pending"]:
+        parts.append(f"⏳ Pending: `{stats['pending']}`")
+    if stats["error"]:
+        parts.append(f"❌ STB API ERROR: `{stats['error']}`")
+
+    header = (
+        f"📋 **CHECKER RESULT**\n🏦 **Broker:** `{broker_name(context)}`\n"
+        f"📅 `{date_.strftime('%d.%m.%Y')}` | 🌐 `{fmt_tz(tz)}` | 🎯 MTG: `{mtg}`\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    )
+    footer = (
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        + " | ".join(parts)
+        + f"\n📊 Win Rate: `{rate}` ({wins}/{checked})"
+    )
+
+    chunks, cur = [], header
+    for ln in lines:
+        if len(cur) + len(ln) + 1 > 3800:
+            chunks.append(cur)
+            cur = ""
+        cur += ("\n" if cur else "") + ln
+    cur += "\n" + footer
+    chunks.append(cur)
+
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+    for i, chunk in enumerate(chunks):
+        is_last = i == len(chunks) - 1
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=chunk,
+            reply_markup=loss_candle_keyboard() if (is_last and loss_entries) else None,
+            parse_mode=constants.ParseMode.MARKDOWN,
+        )
+
+
+async def show_loss_candles_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    loss_entries = context.user_data.get("last_loss_entries", [])
+    if not loss_entries:
+        await context.bot.send_message(chat_id=update.effective_chat.id, text="ℹ️ No loss candles found.")
+        return
+
+    for item in loss_entries:
+        chart_buf = await asyncio.to_thread(
+            generate_chart_image,
+            item["window"],
+            item["pair"],
+            f"LOSS ({item['entry_time']} {item['direction']})",
+            item["hl"],
+            item["tz"],
+        )
+        caption = (
+            "❌ **LOSS CANDLE**\n"
+            f"📊 **Pair:** `{item['pair']}`\n"
+            f"📅 **Date:** `{item['date']}` ({fmt_tz(item['tz'])})\n"
+            f"⏰ **Entry:** `{item['entry_time']}`\n"
+            f"♻️ **Direction:** `{item['direction']}`"
+        )
+        await context.bot.send_photo(
+            chat_id=update.effective_chat.id,
+            photo=chart_buf,
+            caption=caption,
+            parse_mode=constants.ParseMode.MARKDOWN,
+        )
+
+
+# --- MARKET LIVE SIGNAL (API BASED) ---
+async def real_live_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    if bd_now().weekday() in [5, 6]:
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text="❌ **REAL MARKET CLOSED!**\n\nআজ শনিবার/রবিবার। রিয়েল মার্কেট বর্তমানে বন্ধ আছে।",
+            parse_mode=constants.ParseMode.MARKDOWN
+        )
+        return
+
+    try:
+        pair_name = random.choice(await api_pair_names(False, 10))
+    except Exception:
+        await context.bot.send_message(chat_id=update.effective_chat.id, text=STB_API_ERROR)
+        return
+    wait_msg = await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text=f"📡 Fetching API data & chart for `{pair_name}`...",
+        parse_mode=constants.ParseMode.MARKDOWN
+    )
+
+    try:
+        candles = await asyncio.to_thread(fetch_candles_from_api, pair_name, "M1", 100, cur_broker(context))
+        direction, confidence, bull_c, bear_c = analyze_signal_from_candles(candles)
+        if direction is None:
+            await _no_signal(context, update.effective_chat.id, wait_msg, pair_name)
+            return
+        chart_buf = await asyncio.to_thread(generate_chart_image, candles, pair_name, f"Signal: {direction}")
+        entry_time = (bd_now() + timedelta(minutes=1)).strftime("%H:%M")
+        last_close = candles[-1].get("close", "N/A")
+
+        caption = (
+            f"=== **REAL LIVE SIGNAL (API)** ===\n🏦 **Broker:** `{broker_name(context)}`\n\n"
+            f"📊 **PAIR:** `{pair_name}`\n"
+            f"⏰ **ENTRY:** `{entry_time}`\n"
+            "⏱ **EXPIRY:** `1 Minute`\n"
+            f"♻️ **DIRECTION:** `{direction}`\n"
+            f"💹 **Last Close:** `{last_close}`\n"
+            f"📈 **MATCH:** `{confidence}`\n\n"
+            "Dm : @shakwat33s"
+        )
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        photo_bytes = chart_buf.getvalue()      # bytes দিলে পুনরায় পাঠানোতেও ছবি খালি হয় না
+        try:
+            await context.bot.send_photo(
+                chat_id=update.effective_chat.id,
+                photo=photo_bytes,
+                caption=caption,
+                parse_mode=constants.ParseMode.MARKDOWN
+            )
+        except Exception:
+            logging.exception("MARKET LIVE: ছবি পাঠানো ব্যর্থ — সাধারণ ক্যাপশনে আবার চেষ্টা")
+            try:
+                plain_caption = caption.replace("**", "").replace("`", "")
+                await context.bot.send_photo(
+                    chat_id=update.effective_chat.id,
+                    photo=photo_bytes,
+                    caption=plain_caption,
+                    read_timeout=60, write_timeout=60,
+                )
+            except Exception:
+                logging.exception("MARKET LIVE: ছবি দ্বিতীয়বারও ব্যর্থ — টেক্সটে পাঠানো হচ্ছে")
+                await context.bot.send_message(chat_id=update.effective_chat.id, text=caption, parse_mode=constants.ParseMode.MARKDOWN)
+    except Exception:
+        logging.exception("MARKET LIVE signal error")
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        await context.bot.send_message(chat_id=update.effective_chat.id, text=STB_API_ERROR, parse_mode=constants.ParseMode.MARKDOWN)
+
+
+# --- OTC LIVE SIGNAL (API + CHART SCREENSHOT) ---
+async def otc_live_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    try:
+        pair_name = random.choice(await api_pair_names(True, 10))
+    except Exception:
+        await context.bot.send_message(chat_id=update.effective_chat.id, text=STB_API_ERROR)
+        return
+    wait_msg = await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text=f"📡 Fetching OTC API data & chart for `{pair_name}`...",
+        parse_mode=constants.ParseMode.MARKDOWN
+    )
+
+    try:
+        candles = await asyncio.to_thread(fetch_candles_from_api, pair_name, "M1", 100, cur_broker(context))
+        direction, confidence, bull_c, bear_c = analyze_signal_from_candles(candles)
+        if direction is None:
+            await _no_signal(context, update.effective_chat.id, wait_msg, pair_name)
+            return
+        chart_buf = await asyncio.to_thread(generate_chart_image, candles, pair_name, f"Signal: {direction}")
+
+        entry_time = (bd_now() + timedelta(minutes=1)).strftime("%H:%M")
+        last_close = candles[-1].get("close", "N/A")
+
+        caption = (
+            f"=== **OTC LIVE SIGNAL (API)** ===\n🏦 **Broker:** `{broker_name(context)}`\n\n"
+            f"📊 **Pair:** `{pair_name}`\n"
+            f"⏰ **Entry:** `{entry_time}`\n"
+            "⏱ **Expiry:** `1 Minute`\n"
+            f"♻️ **Direction:** `{direction}`\n"
+            f"💹 **Last Close:** `{last_close}`\n"
+            f"📈 **Match:** `{confidence}`\n\n"
+            "Dm : @shakwat33s"
+        )
+
+        await wait_msg.delete()
+        await context.bot.send_photo(
+            chat_id=update.effective_chat.id,
+            photo=chart_buf,
+            caption=caption,
+            parse_mode=constants.ParseMode.MARKDOWN
+        )
+    except Exception as e:
+        await wait_msg.delete()
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=STB_API_ERROR,
+            parse_mode=constants.ParseMode.MARKDOWN
+        )
+
+
+# --- AI SIGNAL HANDLER (API BASED) ---
+async def ai_signal_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text="📸 **Please send a screenshot of your Quotex chart.**\n\nI will detect the pair, fetch API candles, and provide the signal for the next minute.",
+        parse_mode=constants.ParseMode.MARKDOWN
+    )
+    return AI_WAIT_PHOTO
+
+
+async def process_ai_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.photo:
+        p_msg = await update.message.reply_text("🔍 Analyzing Screenshot & Fetching API Data...")
+        photo_file = await update.message.photo[-1].get_file()
+        photo_bytes = await photo_file.download_as_bytearray()
+        pair_name = await asyncio.to_thread(get_pair_from_image, photo_bytes)
+        if not pair_name:
+            await p_msg.delete()
+            await update.message.reply_text(STB_API_ERROR)
+            return AI_WAIT_PHOTO
+
+        try:
+            candles = await asyncio.to_thread(fetch_candles_from_api, pair_name, "M1", 100, cur_broker(context))
+        except Exception:
+            await p_msg.delete()
+            await update.message.reply_text(STB_API_ERROR)
+            return AI_WAIT_PHOTO
+
+        sig_dir, confidence, _, _ = analyze_signal_from_candles(candles)
+        if sig_dir is None:
+            await _no_signal(context, update.effective_chat.id, p_msg, pair_name)
+            return AI_WAIT_PHOTO
+        direction = "🟢 CALL" if "CALL" in sig_dir else "🔴 PUT"
+        entry_time = (bd_now() + timedelta(minutes=1)).strftime("%H:%M")
+
+        output = (
+            f"🚀 **SWIFT AI LIVE SIGNAL (API)**\n🏦 **Broker:** `{broker_name(context)}`\n\n"
+            f"📊 **Pair:** `{pair_name}`\n"
+            f"⏰ **Entry:** `{entry_time}`\n"
+            "⏱ **Expiry:** `1 Minute`\n"
+            f"🎯 **Direction:** `{direction}`\n\n"
+            "📈 **Trend Analysis**\n"
+            f"• Match: `{confidence}`\n\n"
+            "⚠️ **Risk Management:**\n"
+            "• Use 2-5% of capital\n"
+            "• Max 3 martingale if needed"
+        )
+        try:
+            chart_buf = await asyncio.to_thread(generate_chart_image, candles, pair_name, f"Signal: {sig_dir}")
+        except Exception:
+            await p_msg.delete()
+            await update.message.reply_text(STB_API_ERROR)
+            return AI_WAIT_PHOTO
+        await p_msg.delete()
+        await context.bot.send_photo(
+            chat_id=update.effective_chat.id,
+            photo=chart_buf,
+            caption=output,
+            parse_mode=constants.ParseMode.MARKDOWN
+        )
+        return ConversationHandler.END
+    else:
+        await update.message.reply_text("❌ Please send a valid screenshot.")
+        return AI_WAIT_PHOTO
+
+
+# --- UNIVERSAL FS GENERATOR (API BASED) ---
+async def fs_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    mode = "real" if feature_of(query.data) == "future_signal" else "otc"
+    context.user_data['mode'] = mode
+
+    if mode == "real":
+        if bd_now().weekday() in [5, 6]:
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text="❌ **SIGNAL NOT AVAILABLE!**\n\nআজ শনিবার/রবিবার। রিয়েল মার্কেট বর্তমানে বন্ধ আছে।"
+            )
+            return ConversationHandler.END
+        title = "📈 **Real Future Signals Generator**"
+    else:
+        title = "🎯 **OTC Future Signals Generator**"
+
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text=f"{title} 📊\n\n🔹 Send **START** time (HH:MM)\n🏆 Example: `09:00`"
+    )
+    return START_TIME
+
+
+async def get_start_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['start_time'] = update.message.text
+    await update.message.reply_text("🔹 Send **END** time (HH:MM)\n🏆 Example: `17:00`")
+    return END_TIME
+
+
+async def get_end_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['end_time'] = update.message.text
+    await update.message.reply_text("📊 Enter Analysis Days (e.g., 10)\n🏆 Example: `3`")
+    return DAYS_COUNT
+
+
+async def get_days_count(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    mode = context.user_data.get('mode', 'otc')
+    start_str = context.user_data.get('start_time')
+    end_str = context.user_data.get('end_time')
+    now = bd_now()
+
+    try:
+        start_time_obj = datetime.strptime(start_str, "%H:%M")
+        end_time_obj = datetime.strptime(end_str, "%H:%M")
+        start_dt = now.replace(hour=start_time_obj.hour, minute=start_time_obj.minute, second=0, microsecond=0)
+        end_dt = now.replace(hour=end_time_obj.hour, minute=end_time_obj.minute, second=0, microsecond=0)
+
+        if end_dt <= start_dt:
+            end_dt += timedelta(days=1)
+    except ValueError:
+        await update.message.reply_text("❌ Invalid format! Please use HH:MM.")
+        return ConversationHandler.END
+
+    p_msg = await update.message.reply_text(f"🌀 Fetching API data for {mode.upper()} Signals...")
+
+    header = "REAL MARKET SIGNALS" if mode == "real" else "OTC FUTURE SIGNALS"
+    try:
+        pairs = await api_pair_names(mode == "otc", 8)
+    except Exception:
+        await p_msg.delete()
+        await update.message.reply_text(STB_API_ERROR)
+        return ConversationHandler.END
+
+    pair_directions = {}
+    for p in pairs:
+        try:
+            c_data = await asyncio.to_thread(fetch_candles_from_api, p, "M1", 100, cur_broker(context))
+            sig_dir, _, _, _ = analyze_signal_from_candles(c_data)
+            pair_directions[p] = None if sig_dir is None else ("CALL" if "CALL" in sig_dir else "PUT")
+        except Exception:
+            pair_directions[p] = None
+
+    pairs = [p for p in pairs if pair_directions.get(p)]
+    if not pairs:
+        await p_msg.delete()
+        await update.message.reply_text(
+            f"⏸ এই মুহূর্তে কোনো পেয়ারে স্ট্র্যাটেজির {MIN_MATCH}টি শর্ত মেলেনি। একটু পরে আবার চেষ্টা করুন।")
+        return ConversationHandler.END
+
+    signals = []
+    current_pointer = start_dt
+    idx = 0
+    while current_pointer < end_dt and len(signals) < 20:
+        pair = pairs[idx % len(pairs)]
+        direction = pair_directions[pair]
+        signals.append(f"M1;{pair};{current_pointer.strftime('%H:%M')};{direction}")
+        current_pointer += timedelta(minutes=6)
+        idx += 1
+
+    output = (f"✅ {header}\n🌈 PREMIUM SIGNALS SWIFT AI\n📅 Date: {start_dt.strftime('%d.%m.%Y')}\n🌐 Timezone: UTC +6:00\n\n") + "\n".join(signals)
+    await p_msg.delete()
+    safe_output = output.replace('.', '\\.').replace('-', '\\-').replace('+', '\\+')
+    await context.bot.send_message(chat_id=update.effective_chat.id, text=f"```\n{safe_output}\n```", parse_mode=constants.ParseMode.MARKDOWN_V2)
+    return ConversationHandler.END
+
+
+# --- OTHER BUTTONS HANDLER ---
+async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = feature_of(query.data)
+    await query.answer()
+
+    if data.startswith("chk_"):
+        await context.bot.send_message(chat_id=update.effective_chat.id, text=SESSION_ENDED)
+        return
+
+    pair_list_msg = (
+        "📊 **TRADING PAIRS REFERENCE**\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "⚠️ Use CHECKER FORMAT for signals\n\n"
+        "❤️ **SWIFT AI**\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "ADAUSD-OTC → Cardano (OTC)\n"
+        "APTUSD-OTC → Aptos (OTC)\n"
+        "ARBUSD-OTC → Arbitrum (OTC)\n"
+        "ATOUSD-OTC → Cosmos (OTC)\n"
+        "AVAUSD-OTC → Avalanche (OTC)\n"
+        "AXSUSD-OTC → Axie Infinity (OTC)\n"
+        "BCHUSD-OTC → Bitcoin Cash (OTC)\n"
+        "BEAUSD-OTC → Beam (OTC)\n"
+        "BNBUSD-OTC → Binance Coin (OTC)\n"
+        "BONUSD-OTC → Bonk (OTC)\n"
+        "BTCUSD-OTC → Bitcoin (OTC)\n"
+        "DASUSD-OTC → Dash (OTC)\n"
+        "DOGUSD-OTC → Dogecoin (OTC)\n"
+        "DOTUSD-OTC → Polkadot (OTC)\n"
+        "ETCUSD-OTC → Ethereum Classic (OTC)\n"
+        "ETHUSD-OTC → Ethereum (OTC)\n"
+        "FLOUSD-OTC → Floki (OTC)\n"
+        "GALUSD-OTC → Gala (OTC)\n"
+        "HMSUSD-OTC → Hamster Kombat (OTC)\n"
+        "LINUSD-OTC → Chainlink (OTC)\n"
+        "LTCUSD-OTC → Litecoin (OTC)\n"
+        "MANUSD-OTC → Decentraland (OTC)\n"
+        "MELUSD-OTC → Melania Meme (OTC)\n"
+        "PEPUSD-OTC → Pepe (OTC)\n"
+        "SHIUSD-OTC → Shiba Inu (OTC)\n"
+        "SOLUSD-OTC → Solana (OTC)\n"
+        "TIAUSD-OTC → Celestia (OTC)\n"
+        "TONUSD-OTC → Toncoin (OTC)\n"
+        "TRUUSD-OTC → Trump (OTC)\n"
+        "TRXUSD-OTC → TRON (OTC)\n"
+        "WIFUSD-OTC → Dogwifhat (OTC)\n"
+        "XRPUSD-OTC → Ripple (OTC)\n"
+        "ZECUSD-OTC → Zcash (OTC)\n"
+        "AUDCAD → AUD/CAD\n"
+        "AUDCHF → AUD/CHF\n"
+        "AUDJPY → AUD/JPY\n"
+        "AUDUSD → AUD/USD\n"
+        "CADJPY → CAD/JPY\n"
+        "CHFJPY → CHF/JPY\n"
+        "EURAUD → EUR/AUD\n"
+        "EURCAD → EUR/CAD\n"
+        "EURCHF → EUR/CHF\n"
+        "EURGBP → EUR/GBP\n"
+        "EURJPY → EUR/JPY\n"
+        "EURUSD → EUR/USD\n"
+        "GBPAUD → GBP/AUD\n"
+        "GBPCAD → GBP/CAD\n"
+        "GBPCHF → GBP/CHF\n"
+        "GBPJPY → GBP/JPY\n"
+        "GBPUSD → GBP/USD\n"
+        "USDCAD → USD/CAD\n"
+        "USDCHF → USD/CHF\n"
+        "USDJPY → USD/JPY\n"
+        "AUDCAD-OTC → AUD/CAD (OTC)\n"
+        "AUDCHF-OTC → AUD/CHF (OTC)\n"
+        "AUDJPY-OTC → AUD/JPY (OTC)\n"
+        "AUDNZD-OTC → AUD/NZD (OTC)\n"
+        "AUDUSD-OTC → AUD/USD (OTC)\n"
+        "CADCHF-OTC → CAD/CHF (OTC)\n"
+        "CADJPY-OTC → CAD/JPY (OTC)\n"
+        "CHFJPY-OTC → CHF/JPY (OTC)\n"
+        "EURAUD-OTC → EUR/AUD (OTC)\n"
+        "EURCAD-OTC → EUR/CAD (OTC)\n"
+        "EURCHF-OTC → EUR/CHF (OTC)\n"
+        "EURGBP-OTC → EUR/GBP (OTC)\n"
+        "EURJPY-OTC → EUR/JPY (OTC)\n"
+        "EURNZD-OTC → EUR/NZD (OTC)\n"
+        "EURSGD-OTC → EUR/SGD (OTC)\n"
+        "EURUSD-OTC → EUR/USD (OTC)\n"
+        "GBPAUD-OTC → GBP/AUD (OTC)\n"
+        "GBPCAD-OTC → GBP/CAD (OTC)\n"
+        "GBPCHF-OTC → GBP/CHF (OTC)\n"
+        "GBPJPY-OTC → GBP/JPY (OTC)\n"
+        "GBPNZD-OTC → GBP/NZD (OTC)\n"
+        "GBPUSD-OTC → GBP/USD (OTC)\n"
+        "NZDCAD-OTC → NZD/CAD (OTC)\n"
+        "NZDCHF-OTC → NZD/CHF (OTC)\n"
+        "NZDJPY-OTC → NZD/JPY (OTC)\n"
+        "NZDUSD-OTC → NZD/USD (OTC)\n"
+        "USDCAD-OTC → USD/CAD (OTC)\n"
+        "USDCHF-OTC → USD/CHF (OTC)\n"
+        "USDJPY-OTC → USD/JPY (OTC)\n"
+        "BRLUSD-OTC → USD/BRL (OTC)\n"
+        "USDARS-OTC → USD/ARS (OTC)\n"
+        "USDBDT-OTC → USD/BDT (OTC)\n"
+        "USDCOP-OTC → USD/COP (OTC)\n"
+        "USDDZD-OTC → USD/DZD (OTC)\n"
+        "USDEGP-OTC → USD/EGP (OTC)\n"
+        "USDIDR-OTC → USD/IDR (OTC)\n"
+        "USDINR-OTC → USD/INR (OTC)\n"
+        "USDMXN-OTC → USD/MXN (OTC)\n"
+        "USDNGN-OTC → USD/NGN (OTC)\n"
+        "USDPHP-OTC → USD/PHP (OTC)\n"
+        "USDPKR-OTC → USD/PKR (OTC)\n"
+        "USDTRY-OTC → USD/TRY (OTC)\n"
+        "USDZAR-OTC → USD/ZAR (OTC)\n"
+        "XAGUSD → Silver\n"
+        "XAGUSD-OTC → Silver (OTC)\n"
+        "XAUUSD → Gold\n"
+        "XAUUSD-OTC → Gold (OTC)\n"
+        "UKBRENT-OTC → UKBrent (OTC)\n"
+        "USCRUDE-OTC → USCrude (OTC)\n"
+        "AXJAUD → S&P/ASX 200\n"
+        "CHIA50 → FTSE China A50 Index\n"
+        "DJIUSD → Dow Jones\n"
+        "F40EUR → CAC 40\n"
+        "FTSGBP → FTSE 100\n"
+        "HSIHKD → Hong Kong 50\n"
+        "IBXEUR → IBEX 35\n"
+        "JPXJPY → Nikkei 225\n"
+        "NDXUSD → NASDAQ 100\n"
+        "STXEUR → EURO STOXX 50\n"
+        "AXP-OTC → American Express (OTC)\n"
+        "BA-OTC → Boeing Company (OTC)\n"
+        "FB-OTC → Facebook Inc (OTC)\n"
+        "INTC-OTC → Intel (OTC)\n"
+        "JNJ-OTC → Johnson & Johnson (OTC)\n"
+        "MCD-OTC → McDonald's (OTC)\n"
+        "MSFT-OTC → Microsoft (OTC)\n"
+        "PFE-OTC → Pfizer Inc (OTC)\n\n"
+        "DM : @shakwat33s 👑"
+    )
+
+    responses = {
+        "time_conv": f"⏰ **CURRENT TIME**\n🇧🇩 BD: `{bd_now().strftime('%H:%M:%S')}`",
+        "pair_list": pair_list_msg
+    }
+
+    if data not in ["checker", "otc_fs", "future_signal", "ai_signal", "otc_live", "market_live", "show_loss_candles"]:
+        text = responses.get(data, "🚧 This feature is under development.")
+        await context.bot.send_message(chat_id=update.effective_chat.id, text=text, parse_mode=constants.ParseMode.MARKDOWN)
+
+
+# =====================================================================
+#  নতুন ফিচার: CHECKER 2.0, PREMIUM EMOJI, LIVE PAYOUTS, CANDLE COLORS,
+#  BACKTEST, TREND FILTER, RECENT TREND, NEWS, NEWS FILTER,
+#  SWAP C/P, FORMATTER, TEXT FONT
+# =====================================================================
+MD = constants.ParseMode.MARKDOWN
+TOOL_WAIT_SWAP, TOOL_WAIT_FORMAT, TOOL_WAIT_FONT, TOOL_WAIT_CHK2 = range(400, 404)
+
+PAIRS_API_URL = "https://bangladeshitrader.com/chart/api/pairs"
+_pairs_cache = {"t": 0, "data": []}
+
+
+def fetch_pairs_api():
+    """Pairs API থেকে সব পেয়ার + payout + খোলা/বন্ধ (৩০ সেকেন্ড ক্যাশ)।"""
+    if time.time() - _pairs_cache["t"] < 30 and _pairs_cache["data"]:
+        return _pairs_cache["data"]
+    r = requests.get(PAIRS_API_URL, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    j = r.json()
+    if not j.get("success") or not j.get("data"):
+        raise ValueError(j.get("error") or "pairs API error")
+    _pairs_cache.update(t=time.time(), data=j["data"])
+    return j["data"]
+
+
+def bot_pair(p) -> str:
+    """API নাম (EURCHF_otc) → বটের নাম (EURCHF-OTC)।"""
+    s = p["pair"] if isinstance(p, dict) else p
+    return s[:-4].upper() + "-OTC" if s.endswith("_otc") else s.upper()
+
+
+def _open_sorted(data, otc: bool):
+    return sorted((p for p in data if p.get("is_open") and bool(p.get("otc")) == otc and (p.get("payout") or 0) > 0),
+                  key=lambda p: -p["payout"])
+
+
+def _split_msg(text: str, limit: int = 3800):
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > limit and cur:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        chunks.append(cur)
+    return chunks
+
+
+TOOL_TITLES = {"candles": "🎨 CANDLE COLORS", "backtest": "🧪 BACKTEST", "trend": "📉 TREND FILTER"}
+
+
+async def api_pair_names(otc: bool, limit: int = None):
+    """শুধু Pairs API থেকে খোলা পেয়ার (payout বেশি আগে)। API ফেল/খালি হলে error দেয়।"""
+    data = await asyncio.to_thread(fetch_pairs_api)
+    ok = [p for p in data if p["pair"].split("_")[0].isupper()]
+    items = _open_sorted(ok, otc)
+    if limit:
+        items = items[:limit]
+    names = [bot_pair(p) for p in items]
+    if not names:
+        raise ValueError("no open pairs")
+    return names
+
+
+async def _top_pairs(n_otc: int = 8, n_real: int = 4):
+    """API থেকে সর্বোচ্চ payout-এর খোলা পেয়ার: [(pair, payout)]। API না পেলে ডিফল্ট তালিকা।"""
+    try:
+        data = await asyncio.to_thread(fetch_pairs_api)
+        # বড়-হাতের নাম ছাড়া (যেমন USCrude) পেয়ার চার্ট API-তে ঝামেলা করতে পারে, তাই বাদ
+        ok = [p for p in data if p["pair"].split("_")[0].isupper()]
+        otc = [(bot_pair(p), p["payout"]) for p in _open_sorted(ok, True)[:n_otc]]
+        real = [(bot_pair(p), p["payout"]) for p in _open_sorted(ok, False)[:n_real]]
+        if otc or real:
+            return otc, real
+    except Exception as e:
+        logging.warning("pairs API error: %s", e)
+    return [], []
+
+
+def _pair_keyboard(tool: str, otc, real):
+    rows = []
+    for group in (otc, real):
+        for i in range(0, len(group), 2):
+            rows.append([btn(f"{p} {pay}%" if pay else p, f"pk:{tool}:{p}", "primary") for p, pay in group[i:i + 2]])
+    return InlineKeyboardMarkup(rows)
+
+
+def _candle_dir(c):
+    try:
+        o, cl = float(c["open"]), float(c["close"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return 1 if cl > o else (-1 if cl < o else 0)
+
+
+def _sma(vals, n):
+    return sum(vals[-n:]) / n if len(vals) >= n else None
+
+
+def trend_of(candles: list):
+    """return (label, emoji, allowed_direction, strength%)"""
+    closes = []
+    for c in candles:
+        try:
+            closes.append(float(c["close"]))
+        except (KeyError, TypeError, ValueError):
+            pass
+    fast, slow = _sma(closes, 10), _sma(closes, 30)
+    if fast is None or slow is None:
+        return "UNKNOWN", "❔", "—", 0
+    last20 = [d for d in (_candle_dir(c) for c in candles[-20:]) if d is not None]
+    ups = sum(1 for d in last20 if d == 1)
+    downs = sum(1 for d in last20 if d == -1)
+    diff = (fast - slow) / slow * 100 if slow else 0
+    strength = int(100 * max(ups, downs) / max(1, ups + downs))
+    if abs(diff) < 0.003 or strength < 55:
+        return "SIDEWAYS", "↔️", "NO TRADE", strength
+    if diff > 0:
+        return "UPTREND", "📈", "CALL", strength
+    return "DOWNTREND", "📉", "PUT", strength
+
+
+# ---------- CHECKER 2.0 (দ্রুত চেক: আজকের তারিখ, UTC+6, MTG 2) ----------
+async def checker2_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    msg = (
+        "⚡ **CHECKER 2.0 (Quick Check)**\n\n"
+        "Send your signal list and I will give the result right away.\n"
+        "• Date: Today (🇧🇩 BD)\n• Time Zone: UTC+6:00\n• MTG: 2 Steps\n\n"
+        "For another date or time zone, use the normal CHECKER.\n"
+        "Example:\n`03:20 EURUSD-OTC CALL`\n`03:22 USDBDT-OTC PUT`\n\nCancel: /cancel"
+    )
+    await context.bot.send_message(chat_id=update.effective_chat.id, text=msg, parse_mode=MD)
+    return TOOL_WAIT_CHK2
+
+
+async def checker2_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    parsed, skipped = parse_signal_lines(update.message.text or "")
+    if not parsed:
+        await update.message.reply_text("❌ No valid signals found. Please send Entry Time, Pair and CALL/PUT.")
+        return TOOL_WAIT_CHK2
+    context.user_data["chk"] = {"signals": parsed, "date": bd_now().date(), "tz": 360, "mtg": 2}
+    await run_checker(update.effective_chat.id, context)
+    return ConversationHandler.END
+
+
+# ---------- PREMIUM EMOJI ----------
+async def premium_emoji_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    pack = AUTO_EMOJI_PACKS[0] if AUTO_EMOJI_PACKS else ""
+    sample = " ".join(list(PREMIUM_EMOJI.keys())[:12]) or "—"
+    text = (
+        "🎁 **PREMIUM EMOJI**\n\n"
+        f"✅ লোড হয়েছে: `{len(PREMIUM_EMOJI)}`টি Premium ইমোজি\n"
+        f"নমুনা: {sample}\n\n"
+        + (f"📦 প্যাক: https://t.me/addemoji/{pack}\n\n" if pack else "")
+        + "ℹ️ বটের সব মেসেজ ও বাটনের ইমোজি অটো Premium হয়ে যায়।\n"
+        "(Premium ইমোজি দেখতে Telegram Premium লাগে; না থাকলে সাধারণ ইমোজি দেখাবে।)"
+    )
+    if _is_owner(update):
+        text += (
+            "\n\n👑 **Owner কমান্ড:**\n`/emojipack <নাম>` প্যাক যোগ\n`/emojilist` তালিকা\n"
+            "`/removeemoji` ইমোজি বাদ\n`/setemoji` হাতে সেট"
+        )
+    await context.bot.send_message(chat_id=update.effective_chat.id, text=text, parse_mode=MD,
+                                   disable_web_page_preview=True)
+
+
+# ---------- LIVE PAYOUTS (Pairs API) ----------
+def _po_keyboard(active: str):
+    def b(label, key):
+        return btn(("✅ " if key == active else "") + label, f"po:{key}", "success" if key == active else "primary")
+    return InlineKeyboardMarkup([
+        [b("OTC", "otc"), b("REAL", "real"), b("TOP 10", "top")],
+        [btn("🔄 Refresh", f"po:{active}", "primary")],
+    ])
+
+
+def _po_icon(v):
+    return "🟢" if v >= 85 else ("🟡" if v >= 70 else "🟠")
+
+
+def build_payouts_text(data, mode: str) -> str:
+    if mode == "top":
+        items = sorted((p for p in data if p.get("is_open") and (p.get("payout") or 0) > 0), key=lambda p: -p["payout"])[:10]
+        title = "🏆 TOP 10 PAYOUT"
+    elif mode == "real":
+        items, title = _open_sorted(data, False), "📈 REAL MARKET PAYOUT"
+    else:
+        items, title = _open_sorted(data, True), "🌙 OTC PAYOUT"
+    lines = [f"💰 **LIVE PAYOUTS — {title}**", "━━━━━━━━━━━━━━━━━━━━"]
+    if not items:
+        lines.append("এই মুহূর্তে কোনো পেয়ার খোলা নেই।")
+    for p in items:
+        lines.append(f"{_po_icon(p['payout'])} `{bot_pair(p)}` : `{p['payout']}%`")
+    closed = sum(1 for p in data if not p.get("is_open"))
+    lines.append(f"\n📊 খোলা: `{len(items)}` | বন্ধ: `{closed}`\n🕒 BD: `{bd_now().strftime('%H:%M:%S')}`")
+    return "\n".join(lines)
+
+
+async def payouts_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chat_id = update.effective_chat.id
+    try:
+        data = await asyncio.to_thread(fetch_pairs_api)
+        mode = "otc"
+        if query.data.startswith("po:"):
+            mode = query.data.split(":", 1)[1]
+        text = build_payouts_text(data, mode)
+    except Exception as e:
+        await context.bot.send_message(chat_id=chat_id, text=STB_API_ERROR, parse_mode=MD)
+        return
+    if query.data.startswith("po:"):
+        try:
+            await context.bot.edit_message_text(chat_id=chat_id, message_id=query.message.message_id, text=text,
+                                                parse_mode=MD, reply_markup=_po_keyboard(mode))
+            return
+        except BadRequest:
+            return      # মেসেজ বদলায়নি (একই ডাটা)
+    await context.bot.send_message(chat_id=chat_id, text=text, parse_mode=MD, reply_markup=_po_keyboard(mode))
+
+
+# ---------- PAIR LIST (Pairs API; না পেলে আগের স্ট্যাটিক তালিকা) ----------
+async def pair_list_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    try:
+        data = await asyncio.to_thread(fetch_pairs_api)
+    except Exception:
+        return await handle_buttons(update, context)     # স্ট্যাটিক তালিকা দেখাবে
+    await query.answer()
+    chat_id = update.effective_chat.id
+    cat_names = {"currencies": "💱 CURRENCIES", "crypto": "🪙 CRYPTO", "commodities": "🛢 COMMODITIES", "exotics": "🌍 EXOTICS / INDEX"}
+    lines = ["📊 **TRADING PAIRS (LIVE API)**", "━━━━━━━━━━━━━━━━━━━━", "⚠️ Use CHECKER FORMAT for signals",
+             "🟢 খোলা | 🔒 বন্ধ | % = payout", "", "❤️ **SWIFT AI**"]
+    for otc in (True, False):
+        lines.append(f"\n**{'🌙 OTC' if otc else '📈 REAL'}**")
+        for cat, name in cat_names.items():
+            items = sorted((p for p in data if bool(p.get("otc")) == otc and p.get("category") == cat),
+                           key=lambda p: bot_pair(p))
+            if not items:
+                continue
+            lines.append(f"\n{name}")
+            for p in items:
+                st = f"🟢 {p['payout']}%" if p.get("is_open") else "🔒"
+                lines.append(f"{bot_pair(p)} - {p['display']} {st}")
+    lines.append(f"\nTotal: {len(data)} pairs\nDM : @shakwat33s 👑")
+    for chunk in _split_msg("\n".join(lines)):
+        await context.bot.send_message(chat_id=chat_id, text=chunk, parse_mode=MD)
+
+
+# ---------- পেয়ার বেছে: CANDLE COLORS / BACKTEST / TREND FILTER ----------
+async def tool_pick_pair(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    tool = feature_of(query.data)
+    otc, real = await _top_pairs(8, 4)
+    if not otc and not real:
+        await context.bot.send_message(chat_id=update.effective_chat.id, text=STB_API_ERROR)
+        return
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text=f"{TOOL_TITLES[tool]}\n\n📊 পেয়ার বেছে নিন (সর্বোচ্চ payout অনুযায়ী, লাইভ):",
+        reply_markup=_pair_keyboard(tool, otc, real),
+    )
+
+
+async def tool_pair_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    _, tool, pair = query.data.split(":", 2)
+    chat_id = update.effective_chat.id
+    wait = await context.bot.send_message(chat_id=chat_id, text=f"📡 `{pair}` এর API ডাটা আনা হচ্ছে...", parse_mode=MD)
+    try:
+        count = 600 if tool == "backtest" else 100
+        candles = await asyncio.to_thread(fetch_candles_from_api, pair, "M1", count, cur_broker(context))
+        if tool == "candles":
+            text = _candle_colors_text(pair, candles)
+        elif tool == "backtest":
+            text = _backtest_text(pair, candles)
+        else:
+            text = _trend_text(pair, candles)
+        await wait.delete()
+        await context.bot.send_message(chat_id=chat_id, text=text, parse_mode=MD)
+    except Exception as e:
+        await wait.delete()
+        await context.bot.send_message(chat_id=chat_id, text=STB_API_ERROR, parse_mode=MD)
+
+
+def _candle_colors_text(pair, candles):
+    last = candles[-20:]
+    icons = {1: "🟢", -1: "🔴", 0: "⚪", None: "❔"}
+    rows = []
+    for c in last:
+        dt = candle_local_datetime(c.get("time"), 360)
+        t = dt.strftime("%H:%M") if dt else "--:--"
+        rows.append(f"`{t}` {icons[_candle_dir(c)]}")
+    dirs = [_candle_dir(c) for c in last]
+    g, r = dirs.count(1), dirs.count(-1)
+    return (
+        f"🎨 **CANDLE COLORS — {pair}**\n(সময়: UTC+6, শেষ {len(last)}টি M1)\n\n"
+        + "\n".join(rows)
+        + f"\n\n🟢 Green: `{g}`  🔴 Red: `{r}`\n"
+        + "স্ট্রিক: " + "".join(icons[d] for d in dirs)
+    )
+
+
+def _backtest_text(pair, candles):
+    """রোলিং উইন্ডোতে বটের নিজস্ব সিগন্যাল লজিক ব্যাকটেস্ট (পরের ক্যান্ডেলে ফলাফল)।"""
+    win = tot = mtg1 = mtg2 = 0
+    streak = max_loss_streak = 0
+    for i in range(30, len(candles) - 3):
+        direction, _, _, _ = analyze_signal_from_candles(candles[max(0, i - 80):i])
+        if direction is None:
+            continue
+        is_call = "CALL" in direction
+        want = 1 if is_call else -1
+        d0 = _candle_dir(candles[i])
+        if d0 is None:
+            continue
+        tot += 1
+        if d0 == want:
+            win += 1
+            streak = 0
+        else:
+            streak += 1
+            max_loss_streak = max(max_loss_streak, streak)
+            d1 = _candle_dir(candles[i + 1])
+            if d1 == want:
+                mtg1 += 1
+            else:
+                d2 = _candle_dir(candles[i + 2])
+                if d2 == want:
+                    mtg2 += 1
+    if tot == 0:
+        return f"❌ `{pair}`: ব্যাকটেস্টের জন্য পর্যাপ্ত ডাটা নেই।"
+    loss = tot - win - mtg1 - mtg2
+    pct = lambda x: f"{x * 100 / tot:.1f}%"
+    return (
+        f"🧪 **BACKTEST — {pair}**\n"
+        f"ডাটা: শেষ `{len(candles)}`টি M1 ক্যান্ডেল | মোট সিগন্যাল: `{tot}`\n\n"
+        f"✅ ডাইরেক্ট জিত: `{win}` ({pct(win)})\n"
+        f"♻️ MTG-1 এ জিত: `{mtg1}` ({pct(mtg1)})\n"
+        f"♻️ MTG-2 এ জিত: `{mtg2}` ({pct(mtg2)})\n"
+        f"❌ ৩ স্টেপেই হার: `{loss}` ({pct(loss)})\n\n"
+        f"📊 MTG-2 সহ মোট জিত: `{pct(win + mtg1 + mtg2)}`\n"
+        f"🔻 সর্বোচ্চ টানা লস: `{max_loss_streak}`\n\n"
+        "⚠️ অতীত ফলাফল ভবিষ্যতের গ্যারান্টি নয়।"
+    )
+
+
+def _trend_text(pair, candles):
+    label, emoji, allowed, strength = trend_of(candles)
+    note = {
+        "CALL": "✅ শুধু **CALL** সিগন্যাল নিন, PUT এড়িয়ে চলুন।",
+        "PUT": "✅ শুধু **PUT** সিগন্যাল নিন, CALL এড়িয়ে চলুন।",
+    }.get(allowed, "⛔ ট্রেন্ড স্পষ্ট নয়, এখন ট্রেড না নেওয়াই ভালো।")
+    return (
+        f"📉 **TREND FILTER — {pair}**\n\n"
+        f"{emoji} ট্রেন্ড: `{label}`\n💪 শক্তি: `{strength}%`\n🎯 অনুমোদিত দিক: `{allowed}`\n"
+        f"💹 শেষ ক্লোজ: `{candles[-1].get('close', 'N/A')}`\n\n{note}"
+    )
+
+
+# ---------- RECENT TREND (একসাথে অনেক পেয়ার) ----------
+async def recent_trend_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    chat_id = update.effective_chat.id
+    wait = await context.bot.send_message(chat_id=chat_id, text="📡 সব পেয়ারের সাম্প্রতিক ট্রেন্ড স্ক্যান হচ্ছে...")
+    otc, real = await _top_pairs(8, 3)
+    pairs = [p for p, _ in otc] + [p for p, _ in real]
+    if bd_now().weekday() in (5, 6):
+        pairs = [p for p, _ in otc]
+    if not pairs:
+        await wait.delete()
+        await context.bot.send_message(chat_id=chat_id, text=STB_API_ERROR)
+        return
+
+    async def one(p):
+        try:
+            c = await asyncio.to_thread(fetch_candles_from_api, p, "M1", 60, cur_broker(context))
+            return p, trend_of(c), None
+        except Exception as e:
+            return p, None, e
+
+    results = await asyncio.gather(*(one(p) for p in pairs))
+    lines = ["🕒 **RECENT TREND (M1)**", "━━━━━━━━━━━━━━━━━━━━"]
+    for p, t, err in results:
+        if err or t is None:
+            lines.append(f"❔ `{p}` → ডাটা নেই")
+        else:
+            lines.append(f"{t[1]} `{p}` : `{t[0]}` ({t[3]}%) | `{t[2]}`")
+    lines.append(f"\n🕒 BD: `{bd_now().strftime('%H:%M:%S')}`")
+    await wait.delete()
+    await context.bot.send_message(chat_id=chat_id, text="\n".join(lines), parse_mode=MD)
+
+
+# ---------- NEWS / NEWS FILTER ----------
+NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+_news_cache = {"t": 0, "data": []}
+
+
+def _load_news():
+    if time.time() - _news_cache["t"] < 600 and _news_cache["data"]:
+        return _news_cache["data"]
+    r = requests.get(NEWS_URL, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    out = []
+    for e in r.json():
+        try:
+            dt = datetime.fromisoformat(e["date"]).astimezone(timezone.utc).replace(tzinfo=None) + timedelta(hours=6)
+        except Exception:
+            continue
+        out.append({"dt": dt, "title": e.get("title", ""), "cur": e.get("country", ""), "impact": e.get("impact", "")})
+    _news_cache.update(t=time.time(), data=out)
+    return out
+
+
+async def news_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    chat_id = update.effective_chat.id
+    try:
+        items = await asyncio.to_thread(_load_news)
+        today = bd_now().date()
+        todays = sorted((n for n in items if n["dt"].date() == today and n["impact"] in ("High", "Medium")),
+                        key=lambda n: n["dt"])
+        if not todays:
+            text = "📰 **NEWS**\n\nআজ কোনো গুরুত্বপূর্ণ (High/Medium) নিউজ নেই। ✅"
+        else:
+            lines = [f"📰 **TODAY NEWS** ({today.strftime('%d.%m.%Y')}, 🇧🇩 BD)", "━━━━━━━━━━━━━━━━━━━━"]
+            for n in todays[:25]:
+                ic = "🔴" if n["impact"] == "High" else "🟠"
+                lines.append(f"{ic} `{n['dt'].strftime('%H:%M')}` **{n['cur']}** — {n['title']}")
+            lines.append("\n🔴 High  🟠 Medium")
+            text = "\n".join(lines)
+    except Exception as e:
+        text = STB_API_ERROR
+    await context.bot.send_message(chat_id=chat_id, text=text, parse_mode=MD)
+
+
+async def news_filter_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    chat_id = update.effective_chat.id
+    try:
+        items = await asyncio.to_thread(_load_news)
+        now = bd_now()
+        high = sorted((n for n in items if n["impact"] == "High" and n["dt"].date() == now.date()), key=lambda n: n["dt"])
+        if not high:
+            text = "🚫 **NEWS FILTER**\n\nআজ কোনো High-impact নিউজ নেই। ট্রেড করা নিরাপদ। ✅"
+        else:
+            lines = ["🚫 **NEWS FILTER — NO TRADE ZONE**", "(High-impact নিউজের ±30 মিনিট এড়িয়ে চলুন, BD সময়)", "━━━━━━━━━━━━━━━━━━━━"]
+            blocked = False
+            for n in high:
+                s, e = n["dt"] - timedelta(minutes=30), n["dt"] + timedelta(minutes=30)
+                active = s <= now <= e
+                blocked = blocked or active
+                lines.append(f"{'⛔' if active else '🔴'} `{s.strftime('%H:%M')}–{e.strftime('%H:%M')}` **{n['cur']}** {n['title']}")
+            lines.append("\n" + ("⛔ **এখন নিউজ জোন চলছে — ট্রেড নয়!**" if blocked else "✅ এই মুহূর্তে কোনো নিউজ জোন নেই।"))
+            text = "\n".join(lines)
+    except Exception as e:
+        text = STB_API_ERROR
+    await context.bot.send_message(chat_id=chat_id, text=text, parse_mode=MD)
+
+
+# ---------- SWAP C/P ----------
+async def swap_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text="♻️ **SWAP C/P**\n\nসিগন্যাল লিস্ট পাঠান, আমি সব CALL ↔ PUT উল্টে দেব (🟢 ↔ 🔴 সহ)।\nবাতিল: /cancel",
+        parse_mode=MD)
+    return TOOL_WAIT_SWAP
+
+
+_SWAP_MAP = {"CALL": "PUT", "PUT": "CALL", "BUY": "SELL", "SELL": "BUY", "UP": "DOWN", "DOWN": "UP",
+             "🟢": "🔴", "🔴": "🟢", "🔼": "🔽", "🔽": "🔼", "⬆": "⬇", "⬇": "⬆"}
+
+
+def _swap_repl(m):
+    w = m.group(0)
+    new = _SWAP_MAP.get(w.upper(), _SWAP_MAP.get(w))
+    if new is None:
+        return w
+    if w.isupper() or not w.isalpha():
+        return new
+    return new.capitalize() if w[0].isupper() else new.lower()
+
+
+async def swap_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text or ""
+    swapped = re.sub(r"\b(?:CALL|PUT|BUY|SELL|UP|DOWN)\b|[🟢🔴🔼🔽⬆⬇]", _swap_repl, text, flags=re.IGNORECASE)
+    if swapped == text:
+        await update.message.reply_text("❌ কোনো CALL/PUT পাওয়া যায়নি। আবার লিস্ট পাঠান।")
+        return TOOL_WAIT_SWAP
+    await update.message.reply_text(f"♻️ **SWAPPED:**\n```\n{swapped.replace('`', chr(39))}\n```", parse_mode=MD)
+    return ConversationHandler.END
+
+
+# ---------- FORMATTER ----------
+async def formatter_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text=("📝 **FORMATTER**\n\nযেকোনো এলোমেলো ফরম্যাটের সিগন্যাল পাঠান, আমি সুন্দর করে সাজিয়ে (সময় অনুযায়ী) দেব:\n"
+              "`M1;EURUSD-OTC;03:20;CALL`\n\nবাতিল: /cancel"),
+        parse_mode=MD)
+    return TOOL_WAIT_FORMAT
+
+
+async def formatter_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    parsed, skipped = parse_signal_lines(update.message.text or "")
+    if not parsed:
+        await update.message.reply_text("❌ কোনো বৈধ সিগন্যাল পাওয়া যায়নি। Entry Time, Pair ও CALL/PUT দিন।")
+        return TOOL_WAIT_FORMAT
+    parsed.sort(key=lambda s: s["entry_time"])
+    block = "\n".join(f"M1;{s['pair']};{s['entry_time']};{s['direction']}" for s in parsed)
+    pretty = "\n".join(
+        f"{'🟢' if s['direction'] == 'CALL' else '🔴'} {s['entry_time']} — {s['pair']} — {s['direction']}" for s in parsed)
+    msg = f"📝 **FORMATTED ({len(parsed)}টি)**\n\n```\n{block}\n```\n{pretty}"
+    if skipped:
+        msg += f"\n\n⚠️ {len(skipped)}টি লাইন বোঝা যায়নি।"
+    await update.message.reply_text(msg, parse_mode=MD)
+    return ConversationHandler.END
+
+
+# ---------- TEXT FONT ----------
+def _shift(text, upper, lower, digit=None):
+    out = []
+    for ch in text:
+        if "A" <= ch <= "Z" and upper:
+            out.append(chr(upper + ord(ch) - 65))
+        elif "a" <= ch <= "z" and lower:
+            out.append(chr(lower + ord(ch) - 97))
+        elif "0" <= ch <= "9" and digit:
+            out.append(chr(digit + ord(ch) - 48))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+_SMALLCAPS = dict(zip("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ"))
+
+
+def make_fonts(t: str):
+    return [
+        ("𝗕𝗼𝗹𝗱", _shift(t, 0x1D5D4, 0x1D5EE, 0x1D7EC)),
+        ("𝘐𝘵𝘢𝘭𝘪𝘤", _shift(t, 0x1D608, 0x1D622)),
+        ("𝘽𝙤𝙡𝙙 𝙄𝙩𝙖𝙡𝙞𝙘", _shift(t, 0x1D63C, 0x1D656)),
+        ("𝙼𝚘𝚗𝚘", _shift(t, 0x1D670, 0x1D68A, 0x1D7F6)),
+        ("𝕱𝖗𝖆𝖐𝖙𝖚𝖗", _shift(t, 0x1D56C, 0x1D586)),
+        ("𝔻𝕠𝕦𝕓𝕝𝕖-𝕊𝕥𝕣𝕦𝕔𝕜", _shift(t, 0x1D538, 0x1D552, 0x1D7D8)),
+        ("𝓢𝓬𝓻𝓲𝓹𝓽", _shift(t, 0x1D4D0, 0x1D4EA)),
+        ("Ⓒⓘⓡⓒⓛⓔⓓ", "".join(chr(0x24B6 + ord(c) - 65) if "A" <= c <= "Z" else chr(0x24D0 + ord(c) - 97) if "a" <= c <= "z" else c for c in t)),
+        ("sᴍᴀʟʟ ᴄᴀᴘs", "".join(_SMALLCAPS.get(c.lower(), c) if c.isalpha() else c for c in t)),
+        ("🅂🅀🅄🄰🅁🄴", "".join(chr(0x1F130 + ord(c.upper()) - 65) if c.isalpha() and c.isascii() else c for c in t)),
+    ]
+
+
+async def font_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text="✍️ **TEXT FONT**\n\nযে লেখা স্টাইলিশ করতে চান ইংরেজিতে পাঠান।\nবাতিল: /cancel",
+        parse_mode=MD)
+    return TOOL_WAIT_FONT
+
+
+async def font_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.message.text or "").strip().replace("`", "'")
+    if not text or len(text) > 200:
+        await update.message.reply_text("❌ ১–২০০ অক্ষরের লেখা পাঠান।")
+        return TOOL_WAIT_FONT
+    lines = ["✍️ **TEXT FONT** (চাপ দিলে কপি হবে)\n"]
+    for name, styled in make_fonts(text):
+        lines.append(f"{name}\n`{styled}`\n")
+    await update.message.reply_text("\n".join(lines), parse_mode=MD)
+    return ConversationHandler.END
+
+
+
+# ---------- ব্রোকার সিলেকশন গেট ----------
+def broker_keyboard(feature: str):
+    btns = [btn(f"{b['emoji']} {b['name']}", f"bk:{k}:{feature}", "primary") for k, b in BROKERS.items()]
+    return InlineKeyboardMarkup([btns[i:i + 2] for i in range(0, len(btns), 2)])
+
+
+async def broker_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ফিচার বাটনে চাপলে আগে ব্রোকার জিজ্ঞেস করে; ব্রোকার বেছে নিলে ফিচারের হ্যান্ডলারে যেতে দেয়।"""
+    q = update.callback_query
+    data = q.data or ""
+
+    if data in BROKER_FEATURES:
+        await q.answer()
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=f"{BROKER_FEATURES[data]}\n\n🏦 **কোন ব্রোকারের জন্য ব্যবহার করতে চান?**\nনিচের বাটন থেকে বেছে নিন:",
+            parse_mode=MD,
+            reply_markup=broker_keyboard(data),
+        )
+        raise ApplicationHandlerStop
+
+    parts = data.split(":", 2)
+    if len(parts) == 3 and parts[1] in BROKERS and parts[2] in BROKER_FEATURES:
+        context.user_data["broker"] = parts[1]
+        try:
+            await q.edit_message_text(f"🏦 ব্রোকার: **{BROKERS[parts[1]]['name']}**", parse_mode=MD)
+        except Exception:
+            pass
+        return          # এবার ফিচারের নিজের হ্যান্ডলার চলবে
+    await q.answer("❌ অবৈধ বাটন", show_alert=False)
+    raise ApplicationHandlerStop
+
+
+BUILD_TAG = "market-live-photo-v3"
+
+
+# =====================================================================
+#  API KEY আপডেট (শুধু এডমিন):  /setkey নতুন_KEY   |   /mykey
+# =====================================================================
+# Railway-তে Volume থাকলে DATA_DIR এ তার mount path দিন (যেমন /data)
+API_KEY_FILE = os.path.join(os.getenv("DATA_DIR") or _BASE_DIR, "api_key.json")
+
+
+def load_api_key():
+    """আগে /setkey দিয়ে সেভ করা key থাকলে সেটিই ব্যবহার হবে।"""
+    global CHART_API_KEY
+    try:
+        with open(API_KEY_FILE, encoding="utf-8") as f:
+            saved = json.load(f).get("key")
+        if saved:
+            CHART_API_KEY = saved
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logging.warning("api_key.json পড়া যায়নি: %s", e)
+
+
+def _mask_key(key: str) -> str:
+    return f"{key[:6]}****{key[-4:]}" if len(key) > 10 else "****"
+
+
+async def cmd_setkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global CHART_API_KEY
+    if not await _owner_only(update):
+        return
+    chat_id = update.effective_chat.id
+
+    async def say(text):
+        await context.bot.send_message(chat_id=chat_id, text=text)
+
+    try:
+        await update.message.delete()          # key যেন চ্যাটে থেকে না যায়
+    except Exception:
+        pass
+    if update.effective_chat.type != "private":
+        await say("⚠️ বটের ইনবক্সে (private chat) কমান্ডটি দিন।")
+        return
+    if len(context.args) != 1:
+        await say("ব্যবহার: /setkey নতুন_API_KEY")
+        return
+
+    CHART_API_KEY = context.args[0].strip()    # সাথে সাথে কার্যকর
+    note = ""
+    try:
+        with open(API_KEY_FILE, "w", encoding="utf-8") as f:
+            json.dump({"key": CHART_API_KEY}, f)
+    except OSError as e:
+        logging.warning("api_key.json সেভ করা যায়নি: %s", e)
+        note = "\n⚠️ ফাইলে সেভ হয়নি, রিস্টার্ট হলে আবার দিতে হবে।"
+
+    try:
+        await asyncio.to_thread(fetch_candles_from_api, "EURUSD-OTC", "M1", 5)
+        status = "✅ API টেস্ট সফল।"
+    except Exception:
+        status = "❌ API টেস্ট ব্যর্থ। Key ঠিক আছে কিনা দেখে আবার দিন।"
+    await say(f"🔑 Key আপডেট হয়েছে: {_mask_key(CHART_API_KEY)}\n{status}{note}")
+
+
+async def cmd_mykey(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    await update.message.reply_text(f"🔑 বর্তমান Key: {_mask_key(CHART_API_KEY)}")
+
+
+def main():
+    print(f"✅ BUILD: {BUILD_TAG} (MARKET LIVE এ স্ক্রিনশট চালু)")
+    if not TOKEN:
+        raise SystemExit("BOT_TOKEN সেট করা নেই। আগে: export BOT_TOKEN='আপনার_টোকেন'")
+    if not CHART_API_KEY:
+        print("⚠️ CHART_API_KEY সেট করা নেই; API থেকে ডাটা আনা কাজ করবে না।")
+    load_api_key()
+    load_removed_emojis()
+    load_premium_emojis()
+    print(f"Premium ইমোজি লোড হয়েছে: {len(PREMIUM_EMOJI)}টি")
+    if not OWNER_ID:
+        print("ℹ️ Premium ইমোজি সেট করতে: বটে /myid লিখে আপনার ID নিন, ফাইলে OWNER_ID = সেই নম্বর বসান, রিস্টার্ট করুন, তারপর বটে /setemoji লিখুন।")
+    app = Application.builder().bot(PremiumBot(token=TOKEN)).post_init(auto_load_emoji_packs).build()
+
+    login_h = ConversationHandler(
+        entry_points=[CommandHandler('start', start)],
+        states={
+            LOGIN_USER: [MessageHandler(filters.TEXT & ~filters.COMMAND, process_username)],
+            LOGIN_PASS: [MessageHandler(filters.TEXT & ~filters.COMMAND, process_password)],
+        },
+        fallbacks=[CommandHandler('start', start)]
+    )
+
+    checker_h = ConversationHandler(
+        entry_points=[CallbackQueryHandler(checker_start, pattern=rf'^{_BK}checker$')],
+        states={
+            CHECKER_WAIT_SIGNALS: [MessageHandler(filters.TEXT & ~filters.COMMAND, checker_receive_signals)],
+            CHECKER_WAIT_DATE: [
+                CallbackQueryHandler(checker_date_cb, pattern='^chk_date:'),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, checker_date_text),
+            ],
+            CHECKER_WAIT_TZ: [
+                CallbackQueryHandler(checker_tz_cb, pattern='^chk_tz:'),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, checker_tz_text),
+            ],
+            CHECKER_WAIT_MTG: [
+                CallbackQueryHandler(checker_mtg_cb, pattern='^chk_mtg:'),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, checker_mtg_text),
+            ],
+        },
+        fallbacks=[CommandHandler('cancel', cancel_cmd)],
+        allow_reentry=True,
+    )
+
+    signal_h = ConversationHandler(
+        entry_points=[CallbackQueryHandler(fs_start, pattern=rf'^{_BK}(otc_fs|future_signal)$')],
+        states={
+            START_TIME: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_start_time)],
+            END_TIME: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_end_time)],
+            DAYS_COUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_days_count)],
+        },
+        fallbacks=[CommandHandler('cancel', cancel_cmd)]
+    )
+
+    ai_h = ConversationHandler(
+        entry_points=[CallbackQueryHandler(ai_signal_start, pattern=rf'^{_BK}ai_signal$')],
+        states={AI_WAIT_PHOTO: [MessageHandler(filters.PHOTO, process_ai_screenshot)]},
+        fallbacks=[CommandHandler('cancel', cancel_cmd)]
+    )
+
+    tools_h = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(checker2_start, pattern=rf'^{_BK}checker2$'),
+            CallbackQueryHandler(swap_start, pattern='^swap$'),
+            CallbackQueryHandler(formatter_start, pattern='^formatter$'),
+            CallbackQueryHandler(font_start, pattern='^text_font$'),
+        ],
+        states={
+            TOOL_WAIT_CHK2: [MessageHandler(filters.TEXT & ~filters.COMMAND, checker2_receive)],
+            TOOL_WAIT_SWAP: [MessageHandler(filters.TEXT & ~filters.COMMAND, swap_receive)],
+            TOOL_WAIT_FORMAT: [MessageHandler(filters.TEXT & ~filters.COMMAND, formatter_receive)],
+            TOOL_WAIT_FONT: [MessageHandler(filters.TEXT & ~filters.COMMAND, font_receive)],
+        },
+        fallbacks=[CommandHandler('cancel', cancel_cmd)],
+        allow_reentry=True,
+    )
+
+    gate_pattern = r'^(bk:.*|' + '|'.join(sorted(BROKER_FEATURES)) + r')$'
+    app.add_handler(CallbackQueryHandler(broker_gate, pattern=gate_pattern), group=-1)
+    app.add_handler(login_h)
+    app.add_handler(checker_h)
+    app.add_handler(signal_h)
+    app.add_handler(ai_h)
+    app.add_handler(tools_h)
+
+    app.add_handler(CommandHandler('myid', cmd_myid))
+    app.add_handler(CommandHandler('setkey', cmd_setkey, filters=filters.UpdateType.MESSAGE))
+    app.add_handler(CommandHandler('mykey', cmd_mykey, filters=filters.UpdateType.MESSAGE))
+    app.add_handler(CommandHandler('setemoji', cmd_setemoji))
+    app.add_handler(CommandHandler('done', cmd_done))
+    app.add_handler(CommandHandler('emojipack', cmd_emojipack))
+    app.add_handler(CommandHandler('emojilist', cmd_emojilist))
+    app.add_handler(CommandHandler('removeemoji', cmd_removeemoji))
+    app.add_handler(CommandHandler('removepack', cmd_removepack))
+    app.add_handler(CommandHandler('clearemoji', cmd_clearemoji))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, capture_emoji), group=1)
+
+    app.add_handler(CallbackQueryHandler(show_loss_candles_callback, pattern='^show_loss_candles$'))
+    app.add_handler(CallbackQueryHandler(otc_live_signal, pattern=rf'^{_BK}otc_live$'))
+    app.add_handler(CallbackQueryHandler(real_live_signal, pattern=rf'^{_BK}market_live$'))
+    app.add_handler(CallbackQueryHandler(premium_emoji_info, pattern='^emoji$'))
+    app.add_handler(CallbackQueryHandler(payouts_cb, pattern='^(payouts|po:.*)$'))
+    app.add_handler(CallbackQueryHandler(pair_list_cb, pattern='^pair_list$'))
+    app.add_handler(CallbackQueryHandler(tool_pick_pair, pattern=rf'^{_BK}(candles|backtest|trend)$'))
+    app.add_handler(CallbackQueryHandler(tool_pair_selected, pattern='^pk:'))
+    app.add_handler(CallbackQueryHandler(recent_trend_cb, pattern=rf'^{_BK}recent_trend$'))
+    app.add_handler(CallbackQueryHandler(news_cb, pattern='^news$'))
+    app.add_handler(CallbackQueryHandler(news_filter_cb, pattern='^news_filter$'))
+    app.add_handler(CallbackQueryHandler(handle_buttons))
+
+    async def _on_error(update, context):
+        logging.error("Unhandled error: %s", context.error, exc_info=context.error)
+    app.add_error_handler(_on_error)
+
+    print("SWIFT AI Bot is Running with UTC+06:00 Offset & Full API Signals...")
+    app.run_polling()
+
+
+if __name__ == '__main__':
+    main()
