@@ -15,7 +15,8 @@ os.environ.setdefault("OMP_THREAD_LIMIT", "1")  # tesseract একটাই থ�
 import pytesseract
 from PIL import Image
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, constants
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError
+from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -43,6 +44,9 @@ async def _safe_cq_answer(self, *args, **kwargs):
         if "query is too old" in m or "query id is invalid" in m:
             return None
         raise
+    except NetworkError as e:      # নেটওয়ার্ক সাময়িক কেটে গেলে হ্যান্ডলার থামবে না
+        logging.warning("callback answer ব্যর্থ (নেটওয়ার্ক): %s", e)
+        return None
 
 
 _CQ.answer = _safe_cq_answer
@@ -3044,6 +3048,210 @@ async def cmd_mykey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🔑 বর্তমান Key: {_mask_key(CHART_API_KEY)}")
 
 
+# =====================================================================
+#  UPDATE: টপ ১০ পেয়ার বাটন + FUTURE SIGNAL এ একাধিক পেয়ার সিলেক্ট
+# =====================================================================
+import contextvars
+
+_forced_pair = contextvars.ContextVar("forced_pair", default=None)
+_orig_api_pair_names = api_pair_names
+_orig_real_live = real_live_signal
+_orig_otc_live = otc_live_signal
+_orig_handle_buttons = handle_buttons
+
+
+async def api_pair_names(otc: bool, limit: int = None):
+    """ইউজার পেয়ার বেছে নিলে সেটিই ফেরত যাবে।"""
+    forced = _forced_pair.get()
+    if forced:
+        return [forced]
+    return await _orig_api_pair_names(otc, limit)
+
+
+async def top10_pairs(otc: bool):
+    """[(pair, payout)] টপ ১০। রিয়েল মার্কেট খোলা থাকলে সেই পেয়ারের OTC বাদ।"""
+    data = await asyncio.to_thread(fetch_pairs_api)
+    data = [p for p in data if p["pair"].split("_")[0].isupper()]
+    items = _open_sorted(data, otc)
+    if otc:
+        real_open = {p["pair"].upper() for p in data if p.get("is_open") and not p.get("otc")}
+        items = [p for p in items if p["pair"].split("_")[0].upper() not in real_open]
+    return [(bot_pair(p), p["payout"]) for p in items[:10]]
+
+
+def _rows(buttons):
+    return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+
+# ---------- MARKET LIVE / OTC LIVE ----------
+async def _show_live_pairs(update, context, otc: bool):
+    await update.callback_query.answer()
+    chat_id = update.effective_chat.id
+    if not otc and bd_now().weekday() in (5, 6):
+        await context.bot.send_message(chat_id=chat_id, text="❌ রিয়েল মার্কেট এখন বন্ধ।")
+        return
+    try:
+        pairs = await top10_pairs(otc)
+    except Exception:
+        pairs = []
+    if not pairs:
+        await context.bot.send_message(chat_id=chat_id, text=STB_API_ERROR)
+        return
+    kind = "o" if otc else "r"
+    buttons = [btn(f"{p} {pay}%", f"lv:{kind}:{p}", "primary") for p, pay in pairs]
+    await context.bot.send_message(chat_id=chat_id, text="📊 পেয়ার বেছে নিন:",
+                                   reply_markup=InlineKeyboardMarkup(_rows(buttons)))
+
+
+async def real_live_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _show_live_pairs(update, context, False)
+
+
+async def otc_live_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _show_live_pairs(update, context, True)
+
+
+# ---------- FUTURE SIGNAL (একাধিক পেয়ার) ----------
+def _fs_keyboard(context):
+    selected = context.user_data.get("fs_sel", [])
+    buttons = [btn(f"{'✅ ' if p in selected else ''}{p} {pay}%", f"fsp:{p}",
+                   "success" if p in selected else "primary")
+               for p, pay in context.user_data.get("fs_list", [])]
+    rows = _rows(buttons)
+    rows.append([btn("সব সিলেক্ট", "fsp:ALL", None), btn("মুছুন", "fsp:NONE", "danger")])
+    rows.append([btn(f"DONE ({len(selected)})", "fsp:DONE", "success")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def fs_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chat_id = update.effective_chat.id
+    mode = "real" if feature_of(query.data) == "future_signal" else "otc"
+    if mode == "real" and bd_now().weekday() in (5, 6):
+        await context.bot.send_message(chat_id=chat_id, text="❌ রিয়েল মার্কেট এখন বন্ধ।")
+        return ConversationHandler.END
+    try:
+        pairs = await top10_pairs(mode == "otc")
+    except Exception:
+        pairs = []
+    if not pairs:
+        await context.bot.send_message(chat_id=chat_id, text=STB_API_ERROR)
+        return ConversationHandler.END
+    context.user_data.update(mode=mode, fs_list=pairs, fs_sel=[])
+    await context.bot.send_message(chat_id=chat_id,
+                                   text="📊 এক বা একাধিক পেয়ার সিলেক্ট করে DONE চাপুন:",
+                                   reply_markup=_fs_keyboard(context))
+    return START_TIME
+
+
+async def get_start_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.user_data.get("fs_sel"):
+        await update.message.reply_text("❌ আগে উপরের বাটন থেকে পেয়ার সিলেক্ট করুন।")
+        return START_TIME
+    context.user_data["start_time"] = bn_to_en(update.message.text).strip()
+    await update.message.reply_text("🔹 Send END time (HH:MM)\nExample: 17:00")
+    return END_TIME
+
+
+async def get_days_count(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    mode = context.user_data.get("mode", "otc")
+    now = bd_now()
+    try:
+        s = datetime.strptime(context.user_data["start_time"], "%H:%M")
+        e = datetime.strptime(bn_to_en(context.user_data["end_time"]).strip(), "%H:%M")
+    except (KeyError, ValueError):
+        await update.message.reply_text("❌ Invalid format! Please use HH:MM.")
+        return ConversationHandler.END
+    start_dt = now.replace(hour=s.hour, minute=s.minute, second=0, microsecond=0)
+    end_dt = now.replace(hour=e.hour, minute=e.minute, second=0, microsecond=0)
+    if end_dt <= start_dt:
+        end_dt += timedelta(days=1)
+
+    wait = await update.message.reply_text("🌀 সিলেক্ট করা পেয়ার বিশ্লেষণ হচ্ছে...")
+    found, skipped = [], []
+    for p in context.user_data.get("fs_sel", []):
+        try:
+            candles = await asyncio.to_thread(fetch_candles_from_api, p, "M1", 100, cur_broker(context))
+            direction = analyze_strategy(candles)["direction"]
+        except Exception:
+            direction = None
+        if direction:
+            found.append((p, direction))
+        else:
+            skipped.append(p)
+    await wait.delete()
+    if not found:
+        await update.message.reply_text("⏸ সিলেক্ট করা কোনো পেয়ারে এখন সিগন্যাল মেলেনি (বা ডাটা পাওয়া যায়নি)।")
+        return ConversationHandler.END
+
+    lines, t, i = [], start_dt, 0
+    while t < end_dt and len(lines) < 20:
+        p, direction = found[i % len(found)]
+        lines.append(f"M1;{p};{t.strftime('%H:%M')};{direction}")
+        t += timedelta(minutes=6)
+        i += 1
+    header = "REAL MARKET SIGNALS" if mode == "real" else "OTC FUTURE SIGNALS"
+    body = "\n".join(lines)
+    text = (f"```\n✅ {header}\n🌈 PREMIUM SIGNALS SWIFT AI\n📅 Date: {start_dt.strftime('%d.%m.%Y')}\n"
+            f"🌐 Timezone: UTC +6:00\n\n{body}\n```")
+    if skipped:
+        text += "\n⏸ সিগন্যাল মেলেনি: " + ", ".join(skipped)
+    await update.message.reply_text(text, parse_mode=constants.ParseMode.MARKDOWN)
+    return ConversationHandler.END
+
+
+# ---------- নতুন বাটনগুলোর হ্যান্ডলার ----------
+async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data or ""
+
+    if data.startswith("lv:"):
+        _, kind, pair = data.split(":", 2)
+        token = _forced_pair.set(pair)
+        try:
+            await (_orig_otc_live if kind == "o" else _orig_real_live)(update, context)
+        finally:
+            _forced_pair.reset(token)
+        return
+
+    if data.startswith("fsp:"):
+        choice = data[4:]
+        selected = context.user_data.setdefault("fs_sel", [])
+        names = [p for p, _ in context.user_data.get("fs_list", [])]
+        if not names:
+            await query.answer("সেশন শেষ, আবার মেনু থেকে শুরু করুন।", show_alert=True)
+            return
+        if choice == "DONE":
+            if not selected:
+                await query.answer("কমপক্ষে ১টি পেয়ার সিলেক্ট করুন।", show_alert=True)
+                return
+            await query.answer()
+            await query.edit_message_text("✅ সিলেক্ট হয়েছে: " + ", ".join(selected))
+            await context.bot.send_message(chat_id=update.effective_chat.id,
+                                           text="🔹 Send START time (HH:MM)\nExample: 09:00")
+            return
+        await query.answer()
+        before = list(selected)
+        if choice == "ALL":
+            selected[:] = names
+        elif choice == "NONE":
+            selected.clear()
+        elif choice in selected:
+            selected.remove(choice)
+        elif choice in names:
+            selected.append(choice)
+        if selected != before:
+            await query.edit_message_reply_markup(reply_markup=_fs_keyboard(context))
+        return
+
+    if feature_of(data) in ("otc_fs", "future_signal"):
+        await fs_start(update, context)
+        return
+
+    await _orig_handle_buttons(update, context)
+
+
 def main():
     print(f"✅ BUILD: {BUILD_TAG} (MARKET LIVE এ স্ক্রিনশট চালু)")
     if not TOKEN:
@@ -3056,7 +3264,11 @@ def main():
     print(f"Premium ইমোজি লোড হয়েছে: {len(PREMIUM_EMOJI)}টি")
     if not OWNER_ID:
         print("ℹ️ Premium ইমোজি সেট করতে: বটে /myid লিখে আপনার ID নিন, ফাইলে OWNER_ID = সেই নম্বর বসান, রিস্টার্ট করুন, তারপর বটে /setemoji লিখুন।")
-    app = Application.builder().bot(PremiumBot(token=TOKEN)).post_init(auto_load_emoji_packs).build()
+    app = Application.builder().bot(PremiumBot(
+        token=TOKEN,
+        request=HTTPXRequest(connection_pool_size=32, connect_timeout=30, read_timeout=30,
+                             write_timeout=30, pool_timeout=30),
+    )).post_init(auto_load_emoji_packs).build()
 
     login_h = ConversationHandler(
         entry_points=[CommandHandler('start', start)],
@@ -3095,7 +3307,8 @@ def main():
             END_TIME: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_end_time)],
             DAYS_COUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_days_count)],
         },
-        fallbacks=[CommandHandler('cancel', cancel_cmd)]
+        fallbacks=[CommandHandler('cancel', cancel_cmd)],
+        allow_reentry=True,
     )
 
     ai_h = ConversationHandler(
@@ -3159,7 +3372,7 @@ def main():
     app.add_error_handler(_on_error)
 
     print("SWIFT AI Bot is Running with UTC+06:00 Offset & Full API Signals...")
-    app.run_polling()
+    app.run_polling(bootstrap_retries=-1)
 
 
 if __name__ == '__main__':
