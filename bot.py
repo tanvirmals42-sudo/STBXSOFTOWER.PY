@@ -54,7 +54,7 @@ _CQ.answer = _safe_cq_answer
 # টোকেন এবং সেটিংস
 # টোকেন ও API key কোডে না রেখে environment variable এ রাখুন:
 #   export BOT_TOKEN='...'   export CHART_API_KEY='...'
-TOKEN = os.getenv("BOT_TOKEN", "8142844054:AAHHuOmLZBUSAvezGmWWak0lU0M_FWm1xZY")
+TOKEN = os.getenv("BOT_TOKEN", "8763468036:AAFQXAe2XDC5hNrt6evZZIWxK5ZYVN19dXY")
 STB_API_ERROR = "❌ STB API ERROR"
 CHART_API_KEY = os.getenv("CHART_API_KEY", "API-BBZX-7USF-DQC9-QUQE")
 
@@ -569,14 +569,14 @@ async def _owner_only(update: Update) -> bool:
     if _is_owner(update):
         return True
     await update.message.reply_text(
-        "⛔ এই কমান্ড শুধু বটের মালিকের জন্য।\n"
-        "ফাইলের OWNER_ID এ আপনার ID বসান (আপনার ID জানতে /myid লিখুন), তারপর বট রিস্টার্ট করুন।"
+        "⛔ This command is for the bot owner only.\n"
+        "Set your ID as OWNER_ID in the file (send /myid to get your ID), then restart the bot."
     )
     return False
 
 
 async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(f"আপনার Telegram ID: {update.effective_user.id}")
+    await update.message.reply_text(f"Your Telegram ID: {update.effective_user.id}")
 
 
 async def cmd_setemoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -585,11 +585,11 @@ async def cmd_setemoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("emoji_remove", None)
     context.user_data["emoji_capture"] = True
     await update.message.reply_text(
-        "✨ এখন Premium ইমোজি পাঠান। একসাথে অনেকগুলো পাঠানো যাবে (প্রতিটি ইমোজি তার সাধারণ ইমোজির জায়গায় বসবে)।\n"
-        "শেষ হলে /done লিখুন।\n\n"
-        "➕ প্যাক থেকে একসাথে নিতে: /emojipack https://t.me/addemoji/প্যাকের_নাম\n"
-        "➖ রিমুভ করতে: /removeemoji  অথবা  /removepack প্যাকের_লিংক\n"
-        "📋 কোনটা সেট আছে/বাকি আছে দেখতে: /emojilist"
+        "✨ Now send Premium emojis. You can send many at once (each replaces its normal emoji).\n"
+        "Send /done when finished.\n\n"
+        "➕ Add from a pack: /emojipack https://t.me/addemoji/PACK_NAME\n"
+        "➖ Remove: /removeemoji  or  /removepack PACK_LINK\n"
+        "📋 See what is set / missing: /emojilist"
     )
 
 
@@ -598,7 +598,7 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     context.user_data.pop("emoji_capture", None)
     context.user_data.pop("emoji_remove", None)
-    await update.message.reply_text(f"✅ শেষ। এখন মোট {len(PREMIUM_EMOJI)}টি Premium ইমোজি সেট আছে। নতুন মেসেজ ও মেনু থেকেই এগুলো দেখা যাবে।")
+    await update.message.reply_text(f"✅ Done. {len(PREMIUM_EMOJI)} Premium emojis are set. They will show in new messages and menus.")
 
 
 async def capture_emoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -615,10 +615,10 @@ async def capture_emoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
             keys.append(_norm_emoji(st.emoji))
         keys = list(dict.fromkeys(keys))
         if not keys:
-            await msg.reply_text("ℹ️ এই মেসেজে সেট করা কোনো ইমোজি পাইনি। যে ইমোজি রিমুভ করতে চান সেটা পাঠান, শেষ করতে /done লিখুন।")
+            await msg.reply_text("ℹ️ No set emoji found in this message. Send the emoji you want to remove, or /done to finish.")
             return
         _remove_keys(keys)
-        await msg.reply_text(f"🗑 {len(keys)}টি রিমুভ হয়েছে: " + " ".join(keys) + f"\n(বাকি আছে {len(PREMIUM_EMOJI)}টি) — আরও পাঠাতে পারেন, শেষ হলে /done")
+        await msg.reply_text(f"🗑 Removed {len(keys)}: " + " ".join(keys) + f"\n({len(PREMIUM_EMOJI)} left) — send more, or /done when finished")
         return
 
     if not context.user_data.get("emoji_capture"):
@@ -642,7 +642,7 @@ async def capture_emoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
             found[_norm_emoji(txt)] = ent.custom_emoji_id
 
     if not found:
-        await msg.reply_text("ℹ️ এই মেসেজে কোনো Premium ইমোজি পাইনি। Premium ইমোজি পাঠান, অথবা শেষ করতে /done লিখুন।")
+        await msg.reply_text("ℹ️ No Premium emoji found in this message. Send Premium emojis, or /done to finish.")
         return
 
     PREMIUM_EMOJI.update(found)
@@ -650,7 +650,7 @@ async def capture_emoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
         REMOVED_EMOJI.difference_update(found)
         save_removed_emojis()
     save_premium_emojis()
-    await msg.reply_text(f"✅ {len(found)}টি ইমোজি সেভ হয়েছে: " + " ".join(found) + f"\n(মোট {len(PREMIUM_EMOJI)}টি)")
+    await msg.reply_text(f"✅ Saved {len(found)} emojis: " + " ".join(found) + f"\n(Total {len(PREMIUM_EMOJI)})")
 
 
 async def add_pack_emojis(bot, pack_name: str, respect_removed: bool = False) -> int:
@@ -715,7 +715,7 @@ async def cmd_emojipack(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     name = (context.args[0] if context.args else "").strip().rstrip("/").split("/")[-1]
     if not name:
-        await update.message.reply_text("ব্যবহার: /emojipack https://t.me/addemoji/প্যাকের_নাম")
+        await update.message.reply_text("Usage: /emojipack https://t.me/addemoji/PACK_NAME")
         return
     try:
         added = await add_pack_emojis(context.bot, name)
@@ -723,7 +723,7 @@ async def cmd_emojipack(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(STB_API_ERROR)
         return
     save_premium_emojis()
-    await update.message.reply_text(f"✅ প্যাক থেকে {added}টি নতুন ইমোজি যোগ হয়েছে। মোট {len(PREMIUM_EMOJI)}টি।\nবাকি আছে কিনা দেখতে /emojilist")
+    await update.message.reply_text(f"✅ Added {added} new emojis from the pack. Total {len(PREMIUM_EMOJI)}.\nSee what is missing: /emojilist")
 
 
 async def cmd_removeemoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -734,18 +734,18 @@ async def cmd_removeemoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if args_text.strip():
         keys = _keys_in_text(args_text)
         if not keys:
-            await update.message.reply_text("ℹ️ এই ইমোজিগুলো সেট করা নেই। কী কী সেট আছে দেখতে /emojilist")
+            await update.message.reply_text("ℹ️ These emojis are not set. See what is set: /emojilist")
             return
         _remove_keys(keys)
-        await update.message.reply_text(f"🗑 {len(keys)}টি রিমুভ হয়েছে: " + " ".join(keys) + f"\n(বাকি আছে {len(PREMIUM_EMOJI)}টি)")
+        await update.message.reply_text(f"🗑 Removed {len(keys)}: " + " ".join(keys) + f"\n({len(PREMIUM_EMOJI)} left)")
         return
     context.user_data.pop("emoji_capture", None)
     context.user_data["emoji_remove"] = True
     await update.message.reply_text(
-        "🗑 রিমুভ মোড চালু। যে ইমোজির Premium ভার্সন মুছতে চান সেটি পাঠান (সাধারণ বা Premium যেকোনোটা, একসাথে অনেকগুলোও চলবে)।\n"
-        "শেষ হলে /done লিখুন।\n\n"
-        "প্যাকের সব ইমোজি একসাথে মুছতে: /removepack https://t.me/addemoji/প্যাকের_নাম\n"
-        "সব মুছতে: /clearemoji"
+        "🗑 Remove mode on. Send the emoji whose Premium version you want to remove (normal or Premium, many at once is fine).\n"
+        "Send /done when finished.\n\n"
+        "Remove a whole pack: /removepack https://t.me/addemoji/PACK_NAME\n"
+        "Remove all: /clearemoji"
     )
 
 
@@ -754,7 +754,7 @@ async def cmd_removepack(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     name = (context.args[0] if context.args else "").strip().rstrip("/").split("/")[-1]
     if not name:
-        await update.message.reply_text("ব্যবহার: /removepack https://t.me/addemoji/প্যাকের_নাম")
+        await update.message.reply_text("Usage: /removepack https://t.me/addemoji/PACK_NAME")
         return
     try:
         sset = await context.bot.get_sticker_set(name)
@@ -768,10 +768,10 @@ async def cmd_removepack(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # শুধু সেই ইমোজিই মোছা হবে যেগুলোর বর্তমান সেটিং এই প্যাকেরই (অন্য প্যাক/হাতে সেট করাগুলো থাকবে)
     keys = [k for k, v in pack_ids.items() if PREMIUM_EMOJI.get(k) == v]
     if not keys:
-        await update.message.reply_text("ℹ️ এই প্যাকের কোনো ইমোজি এখন সেট নেই।")
+        await update.message.reply_text("ℹ️ No emoji from this pack is currently set.")
         return
     _remove_keys(keys)
-    await update.message.reply_text(f"🗑 প্যাক থেকে {len(keys)}টি ইমোজি রিমুভ হয়েছে। বাকি আছে {len(PREMIUM_EMOJI)}টি।\nআবার যোগ করতে: /emojipack https://t.me/addemoji/{name}")
+    await update.message.reply_text(f"🗑 Removed {len(keys)} emojis from the pack. {len(PREMIUM_EMOJI)} left.\nTo add again: /emojipack https://t.me/addemoji/{name}")
 
 
 def _emojis_used_in_bot():
@@ -793,14 +793,14 @@ async def cmd_emojilist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     used = _emojis_used_in_bot()
     missing = [e for e in used if e not in PREMIUM_EMOJI]
-    text = f"📋 বটে ব্যবহৃত ইমোজি: {len(used)}টি | Premium সেট আছে: {len(used) - len(missing)}টি"
+    text = f"📋 Emojis used in the bot: {len(used)} | Premium set: {len(used) - len(missing)}"
     if PREMIUM_EMOJI:
-        text += f"\n\n✅ এখন সেট আছে ({len(PREMIUM_EMOJI)}টি):\n" + " ".join(PREMIUM_EMOJI)
-        text += "\n\n➖ রিমুভ করতে: /removeemoji"
+        text += f"\n\n✅ Currently set ({len(PREMIUM_EMOJI)}):\n" + " ".join(PREMIUM_EMOJI)
+        text += "\n\n➖ To remove: /removeemoji"
     if missing:
-        text += "\n\n❌ এগুলোর Premium ভার্সন এখনও নেই:\n" + " ".join(missing) + "\n\n/setemoji দিয়ে এগুলোর Premium ভার্সন পাঠান।"
+        text += "\n\n❌ No Premium version yet for:\n" + " ".join(missing) + "\n\nSend their Premium versions with /setemoji."
     else:
-        text += "\n\n🎉 সব ইমোজির Premium ভার্সন সেট আছে।"
+        text += "\n\n🎉 All emojis have a Premium version set."
     await update.message.reply_text(text)
 
 
@@ -811,7 +811,7 @@ async def cmd_clearemoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
     PREMIUM_EMOJI.clear()
     save_premium_emojis()
     save_removed_emojis()
-    await update.message.reply_text("🗑 সব Premium ইমোজি মুছে ফেলা হয়েছে। বট এখন সাধারণ ইমোজি দেখাবে।")
+    await update.message.reply_text("🗑 All Premium emojis removed. The bot will now show normal emojis.")
 
 
 def bn_to_en(text: str) -> str:
@@ -1165,13 +1165,55 @@ def analyze_strategy(candles: list):
     return res
 
 
+def strategy_overlays(candles: list):
+    """চার্টে আঁকার জন্য স্ট্র্যাটেজির উপাদান: EMA7, EMA21, Support/Resistance জোন, Rejection।"""
+    out = {"e7": [], "e21": [], "sup": [], "res": [], "tol": 0.0, "rej": None}
+    rows = []
+    for c in candles:
+        try:
+            rows.append((float(c["open"]), float(c["high"]), float(c["low"]), float(c["close"])))
+        except (KeyError, TypeError, ValueError):
+            rows.append(None)
+    good = [r for r in rows if r]
+    if len(good) < 8 or len(good) != len(rows):
+        return out
+    closes = [r[3] for r in rows]
+    highs = [r[1] for r in rows]
+    lows = [r[2] for r in rows]
+    out["e7"] = _ema_series(closes, 7)
+    out["e21"] = _ema_series(closes, 21)
+    rng14 = [hh - ll for hh, ll in zip(highs[-15:-1], lows[-15:-1])]
+    atr = (sum(rng14) / len(rng14)) if rng14 else 0
+    tol = max(atr * ZONE_TOL_ATR, 1e-9)
+    out["tol"] = tol
+    base_h = highs[-ZONE_LOOKBACK - 1:-1]
+    base_l = lows[-ZONE_LOOKBACK - 1:-1]
+    k = 2
+    if len(base_h) > 2 * k + 1:
+        res_pts = [base_h[i] for i in range(k, len(base_h) - k) if base_h[i] == max(base_h[i - k:i + k + 1])]
+        sup_pts = [base_l[i] for i in range(k, len(base_l) - k) if base_l[i] == min(base_l[i - k:i + k + 1])]
+        out["sup"] = _cluster_levels(sup_pts, tol)
+        out["res"] = _cluster_levels(res_pts, tol)
+    o, h, l, c = rows[-1]
+    full = h - l
+    if full > 0:
+        body = abs(c - o)
+        lower = min(o, c) - l
+        upper = h - max(o, c)
+        if lower >= full * REJ_WICK_RATIO and lower >= 2 * body and lower > upper:
+            out["rej"] = "CALL"
+        elif upper >= full * REJ_WICK_RATIO and upper >= 2 * body and upper > lower:
+            out["rej"] = "PUT"
+    return out
+
+
 def analyze_signal_from_candles(candles: list):
     """return (direction, info, call_votes, put_votes). direction = None হলে সিগন্যাল নেই।"""
     r = analyze_strategy(candles)
     if r["direction"] is None:
         return None, "—", len(r["call"]), len(r["put"])
     direction = "CALL 🟢" if r["direction"] == "CALL" else "PUT 🔴"
-    info = f"{len(r['matched'])}/{MAX_FACTORS} ({', '.join(r['matched'])})" + (" 🔥 FULL MATCH" if r["strong"] else "")
+    info = "STB SETUP 2.0"
     return direction, info, len(r["call"]), len(r["put"])
 
 
@@ -1183,8 +1225,7 @@ async def _no_signal(context, chat_id, wait_msg, pair):
     await context.bot.send_message(
         chat_id=chat_id,
         text=(f"⏸ **NO SIGNAL — `{pair}`**\n\n"
-              f"EMA7 / EMA21 / Support / Resistance / Rejection থেকে কমপক্ষে {MIN_MATCH}টি একদিকে মেলেনি।\n"
-              "একটু পরে আবার চেষ্টা করুন বা অন্য পেয়ার দিন।"),
+              "Please try again in a moment or choose another pair."),
         parse_mode=constants.ParseMode.MARKDOWN,
     )
 
@@ -1232,6 +1273,7 @@ def generate_chart_image(candles: list, pair_label: str, title_suffix: str, high
 
     plot_candles = candles[-35:] if len(candles) > 35 else candles
     offset = max(0, len(candles) - len(plot_candles))
+    ov = strategy_overlays(candles)
     if highlight_idx is None:
         hl = set()
     elif isinstance(highlight_idx, (list, set, tuple)):
@@ -1315,6 +1357,22 @@ def generate_chart_image(candles: list, pair_label: str, title_suffix: str, high
         img = Image.alpha_composite(img, hl_layer)
         d = ImageDraw.Draw(img)
 
+    # Support / Resistance জোন (ক্যান্ডেলের পিছনে স্বচ্ছ ব্যান্ড, কোনো লেখা ছাড়া)
+    zl = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    zd = ImageDraw.Draw(zl)
+    half_tol = ov["tol"] / 2 if ov["tol"] else 0
+    for levels, zc in ((ov["sup"], (0, 200, 120)), (ov["res"], (255, 90, 110))):
+        for lv in levels:
+            if lv + half_tol < ymin or lv - half_tol > ymax:
+                continue
+            y_top = max(T, py(lv + half_tol))
+            y_bot = min(B, py(lv - half_tol))
+            if y_bot - y_top < 3:
+                y_top, y_bot = max(T, py(lv) - 2), min(B, py(lv) + 2)
+            zd.rectangle([L, y_top, R_, y_bot], fill=zc + (46,), outline=zc + (120,))
+    img = Image.alpha_composite(img, zl)
+    d = ImageDraw.Draw(img)
+
     # ক্যান্ডেল
     closes = []
     half = max(2, step_x * 0.30)
@@ -1334,14 +1392,20 @@ def generate_chart_image(candles: list, pair_label: str, title_suffix: str, high
             my = py(h) - 14
             d.polygon([(x - 7, my - 6), (x + 7, my - 6), (x, my + 6)], fill=GOLD + (255,), outline=(0, 0, 0, 255))
 
-    # EMA(8)
-    if n >= 8:
-        k_ = 2 / 9
-        ema = [closes[0]]
-        for v in closes[1:]:
-            ema.append(v * k_ + ema[-1] * (1 - k_))
-        pts = [(px(i), py(v)) for i, v in enumerate(ema)]
-        d.line(pts, fill=GOLD + (255,), width=3, joint="curve")
+    # EMA 7 (সোনালি) ও EMA 21 (নীল) — স্ট্র্যাটেজির লাইন
+    if ov["e7"] and ov["e21"]:
+        e7p = ov["e7"][offset:]
+        e21p = ov["e21"][offset:]
+        d.line([(px(i), py(v)) for i, v in enumerate(e21p)], fill=(90, 170, 255, 255), width=3, joint="curve")
+        d.line([(px(i), py(v)) for i, v in enumerate(e7p)], fill=GOLD + (255,), width=3, joint="curve")
+
+    # Rejection চিহ্ন (শেষ ক্যান্ডেলের উইকে ডায়মন্ড)
+    if ov["rej"]:
+        lc = plot_candles[-1]
+        ry = py(float(lc["low"])) + 12 if ov["rej"] == "CALL" else py(float(lc["high"])) - 12
+        rx = px(n - 1)
+        d.polygon([(rx, ry - 7), (rx + 7, ry), (rx, ry + 7), (rx - 7, ry)],
+                  fill=(255, 255, 255, 255), outline=(0, 0, 0, 255))
 
     # শেষ প্রাইস লাইন ও ট্যাগ
     last = closes[-1]
@@ -1564,7 +1628,7 @@ async def process_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("chk", None)
     if update.message:
-        await update.message.reply_text("❌ বাতিল করা হয়েছে।")
+        await update.message.reply_text("❌ Cancelled.")
     return ConversationHandler.END
 
 
@@ -1924,7 +1988,7 @@ async def real_live_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if bd_now().weekday() in [5, 6]:
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
-            text="❌ **REAL MARKET CLOSED!**\n\nআজ শনিবার/রবিবার। রিয়েল মার্কেট বর্তমানে বন্ধ আছে।",
+            text="❌ **REAL MARKET CLOSED!**\n\nIt is Saturday/Sunday. The real market is currently closed.",
             parse_mode=constants.ParseMode.MARKDOWN
         )
         return
@@ -2128,7 +2192,7 @@ async def fs_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if bd_now().weekday() in [5, 6]:
             await context.bot.send_message(
                 chat_id=update.effective_chat.id,
-                text="❌ **SIGNAL NOT AVAILABLE!**\n\nআজ শনিবার/রবিবার। রিয়েল মার্কেট বর্তমানে বন্ধ আছে।"
+                text="❌ **SIGNAL NOT AVAILABLE!**\n\nIt is Saturday/Sunday. The real market is currently closed."
             )
             return ConversationHandler.END
         title = "📈 **Real Future Signals Generator**"
@@ -2195,7 +2259,7 @@ async def get_days_count(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not pairs:
         await p_msg.delete()
         await update.message.reply_text(
-            f"⏸ এই মুহূর্তে কোনো পেয়ারে স্ট্র্যাটেজির {MIN_MATCH}টি শর্ত মেলেনি। একটু পরে আবার চেষ্টা করুন।")
+            "⏸ No signal on any pair right now. Please try again in a moment.")
         return ConversationHandler.END
 
     signals = []
@@ -2205,7 +2269,7 @@ async def get_days_count(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pair = pairs[idx % len(pairs)]
         direction = pair_directions[pair]
         signals.append(f"M1;{pair};{current_pointer.strftime('%H:%M')};{direction}")
-        current_pointer += timedelta(minutes=6)
+        current_pointer += timedelta(minutes=random.randint(2, 12))
         idx += 1
 
     output = (f"✅ {header}\n🌈 PREMIUM SIGNALS SWIFT AI\n📅 Date: {start_dt.strftime('%d.%m.%Y')}\n🌐 Timezone: UTC +6:00\n\n") + "\n".join(signals)
@@ -2517,16 +2581,16 @@ async def premium_emoji_info(update: Update, context: ContextTypes.DEFAULT_TYPE)
     sample = " ".join(list(PREMIUM_EMOJI.keys())[:12]) or "—"
     text = (
         "🎁 **PREMIUM EMOJI**\n\n"
-        f"✅ লোড হয়েছে: `{len(PREMIUM_EMOJI)}`টি Premium ইমোজি\n"
-        f"নমুনা: {sample}\n\n"
-        + (f"📦 প্যাক: https://t.me/addemoji/{pack}\n\n" if pack else "")
-        + "ℹ️ বটের সব মেসেজ ও বাটনের ইমোজি অটো Premium হয়ে যায়।\n"
-        "(Premium ইমোজি দেখতে Telegram Premium লাগে; না থাকলে সাধারণ ইমোজি দেখাবে।)"
+        f"✅ Loaded: `{len(PREMIUM_EMOJI)}` Premium emojis\n"
+        f"Sample: {sample}\n\n"
+        + (f"📦 Pack: https://t.me/addemoji/{pack}\n\n" if pack else "")
+        + "ℹ️ All emojis in bot messages and buttons turn into Premium emojis automatically.\n"
+        "(Telegram Premium is needed to see them; otherwise normal emojis are shown.)"
     )
     if _is_owner(update):
         text += (
-            "\n\n👑 **Owner কমান্ড:**\n`/emojipack <নাম>` প্যাক যোগ\n`/emojilist` তালিকা\n"
-            "`/removeemoji` ইমোজি বাদ\n`/setemoji` হাতে সেট"
+            "\n\n👑 **Owner commands:**\n`/emojipack <name>` add pack\n`/emojilist` list\n"
+            "`/removeemoji` remove emoji\n`/setemoji` set manually"
         )
     await context.bot.send_message(chat_id=update.effective_chat.id, text=text, parse_mode=MD,
                                    disable_web_page_preview=True)
@@ -2556,11 +2620,11 @@ def build_payouts_text(data, mode: str) -> str:
         items, title = _open_sorted(data, True), "🌙 OTC PAYOUT"
     lines = [f"💰 **LIVE PAYOUTS — {title}**", "━━━━━━━━━━━━━━━━━━━━"]
     if not items:
-        lines.append("এই মুহূর্তে কোনো পেয়ার খোলা নেই।")
+        lines.append("No pairs are open right now.")
     for p in items:
         lines.append(f"{_po_icon(p['payout'])} `{bot_pair(p)}` : `{p['payout']}%`")
     closed = sum(1 for p in data if not p.get("is_open"))
-    lines.append(f"\n📊 খোলা: `{len(items)}` | বন্ধ: `{closed}`\n🕒 BD: `{bd_now().strftime('%H:%M:%S')}`")
+    lines.append(f"\n📊 Open: `{len(items)}` | Closed: `{closed}`\n🕒 BD: `{bd_now().strftime('%H:%M:%S')}`")
     return "\n".join(lines)
 
 
@@ -2598,7 +2662,7 @@ async def pair_list_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     cat_names = {"currencies": "💱 CURRENCIES", "crypto": "🪙 CRYPTO", "commodities": "🛢 COMMODITIES", "exotics": "🌍 EXOTICS / INDEX"}
     lines = ["📊 **TRADING PAIRS (LIVE API)**", "━━━━━━━━━━━━━━━━━━━━", "⚠️ Use CHECKER FORMAT for signals",
-             "🟢 খোলা | 🔒 বন্ধ | % = payout", "", "❤️ **SWIFT AI**"]
+             "🟢 Open | 🔒 Closed | % = payout", "", "❤️ **SWIFT AI**"]
     for otc in (True, False):
         lines.append(f"\n**{'🌙 OTC' if otc else '📈 REAL'}**")
         for cat, name in cat_names.items():
@@ -2626,7 +2690,7 @@ async def tool_pick_pair(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await context.bot.send_message(
         chat_id=update.effective_chat.id,
-        text=f"{TOOL_TITLES[tool]}\n\n📊 পেয়ার বেছে নিন (সর্বোচ্চ payout অনুযায়ী, লাইভ):",
+        text=f"{TOOL_TITLES[tool]}\n\n📊 Choose a pair (live, highest payout first):",
         reply_markup=_pair_keyboard(tool, otc, real),
     )
 
@@ -2636,7 +2700,7 @@ async def tool_pair_selected(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.answer()
     _, tool, pair = query.data.split(":", 2)
     chat_id = update.effective_chat.id
-    wait = await context.bot.send_message(chat_id=chat_id, text=f"📡 `{pair}` এর API ডাটা আনা হচ্ছে...", parse_mode=MD)
+    wait = await context.bot.send_message(chat_id=chat_id, text=f"📡 Fetching API data for `{pair}`...", parse_mode=MD)
     try:
         count = 600 if tool == "backtest" else 100
         candles = await asyncio.to_thread(fetch_candles_from_api, pair, "M1", count, cur_broker(context))
@@ -2664,10 +2728,10 @@ def _candle_colors_text(pair, candles):
     dirs = [_candle_dir(c) for c in last]
     g, r = dirs.count(1), dirs.count(-1)
     return (
-        f"🎨 **CANDLE COLORS — {pair}**\n(সময়: UTC+6, শেষ {len(last)}টি M1)\n\n"
+        f"🎨 **CANDLE COLORS — {pair}**\n(Time: UTC+6, last {len(last)} M1 candles)\n\n"
         + "\n".join(rows)
         + f"\n\n🟢 Green: `{g}`  🔴 Red: `{r}`\n"
-        + "স্ট্রিক: " + "".join(icons[d] for d in dirs)
+        + "Streak: " + "".join(icons[d] for d in dirs)
     )
 
 
@@ -2699,32 +2763,32 @@ def _backtest_text(pair, candles):
                 if d2 == want:
                     mtg2 += 1
     if tot == 0:
-        return f"❌ `{pair}`: ব্যাকটেস্টের জন্য পর্যাপ্ত ডাটা নেই।"
+        return f"❌ `{pair}`: Not enough data for a backtest."
     loss = tot - win - mtg1 - mtg2
     pct = lambda x: f"{x * 100 / tot:.1f}%"
     return (
         f"🧪 **BACKTEST — {pair}**\n"
-        f"ডাটা: শেষ `{len(candles)}`টি M1 ক্যান্ডেল | মোট সিগন্যাল: `{tot}`\n\n"
-        f"✅ ডাইরেক্ট জিত: `{win}` ({pct(win)})\n"
-        f"♻️ MTG-1 এ জিত: `{mtg1}` ({pct(mtg1)})\n"
-        f"♻️ MTG-2 এ জিত: `{mtg2}` ({pct(mtg2)})\n"
-        f"❌ ৩ স্টেপেই হার: `{loss}` ({pct(loss)})\n\n"
-        f"📊 MTG-2 সহ মোট জিত: `{pct(win + mtg1 + mtg2)}`\n"
-        f"🔻 সর্বোচ্চ টানা লস: `{max_loss_streak}`\n\n"
-        "⚠️ অতীত ফলাফল ভবিষ্যতের গ্যারান্টি নয়।"
+        f"Data: last `{len(candles)}` M1 candles | Total signals: `{tot}`\n\n"
+        f"✅ Direct wins: `{win}` ({pct(win)})\n"
+        f"♻️ Wins at MTG-1: `{mtg1}` ({pct(mtg1)})\n"
+        f"♻️ Wins at MTG-2: `{mtg2}` ({pct(mtg2)})\n"
+        f"❌ Lost all 3 steps: `{loss}` ({pct(loss)})\n\n"
+        f"📊 Total wins with MTG-2: `{pct(win + mtg1 + mtg2)}`\n"
+        f"🔻 Max losing streak: `{max_loss_streak}`\n\n"
+        "⚠️ Past results do not guarantee future results."
     )
 
 
 def _trend_text(pair, candles):
     label, emoji, allowed, strength = trend_of(candles)
     note = {
-        "CALL": "✅ শুধু **CALL** সিগন্যাল নিন, PUT এড়িয়ে চলুন।",
-        "PUT": "✅ শুধু **PUT** সিগন্যাল নিন, CALL এড়িয়ে চলুন।",
-    }.get(allowed, "⛔ ট্রেন্ড স্পষ্ট নয়, এখন ট্রেড না নেওয়াই ভালো।")
+        "CALL": "✅ Take only **CALL** signals, avoid PUT.",
+        "PUT": "✅ Take only **PUT** signals, avoid CALL.",
+    }.get(allowed, "⛔ Trend is not clear, better not to trade now.")
     return (
         f"📉 **TREND FILTER — {pair}**\n\n"
-        f"{emoji} ট্রেন্ড: `{label}`\n💪 শক্তি: `{strength}%`\n🎯 অনুমোদিত দিক: `{allowed}`\n"
-        f"💹 শেষ ক্লোজ: `{candles[-1].get('close', 'N/A')}`\n\n{note}"
+        f"{emoji} Trend: `{label}`\n💪 Strength: `{strength}%`\n🎯 Allowed direction: `{allowed}`\n"
+        f"💹 Last close: `{candles[-1].get('close', 'N/A')}`\n\n{note}"
     )
 
 
@@ -2732,7 +2796,7 @@ def _trend_text(pair, candles):
 async def recent_trend_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.callback_query.answer()
     chat_id = update.effective_chat.id
-    wait = await context.bot.send_message(chat_id=chat_id, text="📡 সব পেয়ারের সাম্প্রতিক ট্রেন্ড স্ক্যান হচ্ছে...")
+    wait = await context.bot.send_message(chat_id=chat_id, text="📡 Scanning recent trend of all pairs...")
     otc, real = await _top_pairs(8, 3)
     pairs = [p for p, _ in otc] + [p for p, _ in real]
     if bd_now().weekday() in (5, 6):
@@ -2753,7 +2817,7 @@ async def recent_trend_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = ["🕒 **RECENT TREND (M1)**", "━━━━━━━━━━━━━━━━━━━━"]
     for p, t, err in results:
         if err or t is None:
-            lines.append(f"❔ `{p}` → ডাটা নেই")
+            lines.append(f"❔ `{p}` → no data")
         else:
             lines.append(f"{t[1]} `{p}` : `{t[0]}` ({t[3]}%) | `{t[2]}`")
     lines.append(f"\n🕒 BD: `{bd_now().strftime('%H:%M:%S')}`")
@@ -2791,7 +2855,7 @@ async def news_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         todays = sorted((n for n in items if n["dt"].date() == today and n["impact"] in ("High", "Medium")),
                         key=lambda n: n["dt"])
         if not todays:
-            text = "📰 **NEWS**\n\nআজ কোনো গুরুত্বপূর্ণ (High/Medium) নিউজ নেই। ✅"
+            text = "📰 **NEWS**\n\nNo important (High/Medium) news today. ✅"
         else:
             lines = [f"📰 **TODAY NEWS** ({today.strftime('%d.%m.%Y')}, 🇧🇩 BD)", "━━━━━━━━━━━━━━━━━━━━"]
             for n in todays[:25]:
@@ -2812,16 +2876,16 @@ async def news_filter_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         now = bd_now()
         high = sorted((n for n in items if n["impact"] == "High" and n["dt"].date() == now.date()), key=lambda n: n["dt"])
         if not high:
-            text = "🚫 **NEWS FILTER**\n\nআজ কোনো High-impact নিউজ নেই। ট্রেড করা নিরাপদ। ✅"
+            text = "🚫 **NEWS FILTER**\n\nNo High-impact news today. Safe to trade. ✅"
         else:
-            lines = ["🚫 **NEWS FILTER — NO TRADE ZONE**", "(High-impact নিউজের ±30 মিনিট এড়িয়ে চলুন, BD সময়)", "━━━━━━━━━━━━━━━━━━━━"]
+            lines = ["🚫 **NEWS FILTER — NO TRADE ZONE**", "(Avoid ±30 minutes around High-impact news, BD time)", "━━━━━━━━━━━━━━━━━━━━"]
             blocked = False
             for n in high:
                 s, e = n["dt"] - timedelta(minutes=30), n["dt"] + timedelta(minutes=30)
                 active = s <= now <= e
                 blocked = blocked or active
                 lines.append(f"{'⛔' if active else '🔴'} `{s.strftime('%H:%M')}–{e.strftime('%H:%M')}` **{n['cur']}** {n['title']}")
-            lines.append("\n" + ("⛔ **এখন নিউজ জোন চলছে — ট্রেড নয়!**" if blocked else "✅ এই মুহূর্তে কোনো নিউজ জোন নেই।"))
+            lines.append("\n" + ("⛔ **News zone is active now — do not trade!**" if blocked else "✅ No news zone right now."))
             text = "\n".join(lines)
     except Exception as e:
         text = STB_API_ERROR
@@ -2833,7 +2897,7 @@ async def swap_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.callback_query.answer()
     await context.bot.send_message(
         chat_id=update.effective_chat.id,
-        text="♻️ **SWAP C/P**\n\nসিগন্যাল লিস্ট পাঠান, আমি সব CALL ↔ PUT উল্টে দেব (🟢 ↔ 🔴 সহ)।\nবাতিল: /cancel",
+        text="♻️ **SWAP C/P**\n\nSend your signal list and I will swap every CALL ↔ PUT (including 🟢 ↔ 🔴).\nCancel: /cancel",
         parse_mode=MD)
     return TOOL_WAIT_SWAP
 
@@ -2856,7 +2920,7 @@ async def swap_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text or ""
     swapped = re.sub(r"\b(?:CALL|PUT|BUY|SELL|UP|DOWN)\b|[🟢🔴🔼🔽⬆⬇]", _swap_repl, text, flags=re.IGNORECASE)
     if swapped == text:
-        await update.message.reply_text("❌ কোনো CALL/PUT পাওয়া যায়নি। আবার লিস্ট পাঠান।")
+        await update.message.reply_text("❌ No CALL/PUT found. Please send the list again.")
         return TOOL_WAIT_SWAP
     await update.message.reply_text(f"♻️ **SWAPPED:**\n```\n{swapped.replace('`', chr(39))}\n```", parse_mode=MD)
     return ConversationHandler.END
@@ -2867,8 +2931,8 @@ async def formatter_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.callback_query.answer()
     await context.bot.send_message(
         chat_id=update.effective_chat.id,
-        text=("📝 **FORMATTER**\n\nযেকোনো এলোমেলো ফরম্যাটের সিগন্যাল পাঠান, আমি সুন্দর করে সাজিয়ে (সময় অনুযায়ী) দেব:\n"
-              "`M1;EURUSD-OTC;03:20;CALL`\n\nবাতিল: /cancel"),
+        text=("📝 **FORMATTER**\n\nSend signals in any messy format and I will arrange them neatly (sorted by time):\n"
+              "`M1;EURUSD-OTC;03:20;CALL`\n\nCancel: /cancel"),
         parse_mode=MD)
     return TOOL_WAIT_FORMAT
 
@@ -2876,15 +2940,15 @@ async def formatter_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def formatter_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parsed, skipped = parse_signal_lines(update.message.text or "")
     if not parsed:
-        await update.message.reply_text("❌ কোনো বৈধ সিগন্যাল পাওয়া যায়নি। Entry Time, Pair ও CALL/PUT দিন।")
+        await update.message.reply_text("❌ No valid signals found. Please send Entry Time, Pair and CALL/PUT.")
         return TOOL_WAIT_FORMAT
     parsed.sort(key=lambda s: s["entry_time"])
     block = "\n".join(f"M1;{s['pair']};{s['entry_time']};{s['direction']}" for s in parsed)
     pretty = "\n".join(
         f"{'🟢' if s['direction'] == 'CALL' else '🔴'} {s['entry_time']} — {s['pair']} — {s['direction']}" for s in parsed)
-    msg = f"📝 **FORMATTED ({len(parsed)}টি)**\n\n```\n{block}\n```\n{pretty}"
+    msg = f"📝 **FORMATTED ({len(parsed)})**\n\n```\n{block}\n```\n{pretty}"
     if skipped:
-        msg += f"\n\n⚠️ {len(skipped)}টি লাইন বোঝা যায়নি।"
+        msg += f"\n\n⚠️ {len(skipped)} lines could not be understood."
     await update.message.reply_text(msg, parse_mode=MD)
     return ConversationHandler.END
 
@@ -2926,7 +2990,7 @@ async def font_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.callback_query.answer()
     await context.bot.send_message(
         chat_id=update.effective_chat.id,
-        text="✍️ **TEXT FONT**\n\nযে লেখা স্টাইলিশ করতে চান ইংরেজিতে পাঠান।\nবাতিল: /cancel",
+        text="✍️ **TEXT FONT**\n\nSend the text you want to style (in English).\nCancel: /cancel",
         parse_mode=MD)
     return TOOL_WAIT_FONT
 
@@ -2934,14 +2998,127 @@ async def font_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def font_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (update.message.text or "").strip().replace("`", "'")
     if not text or len(text) > 200:
-        await update.message.reply_text("❌ ১–২০০ অক্ষরের লেখা পাঠান।")
+        await update.message.reply_text("❌ Please send text of 1–200 characters.")
         return TOOL_WAIT_FONT
-    lines = ["✍️ **TEXT FONT** (চাপ দিলে কপি হবে)\n"]
+    lines = ["✍️ **TEXT FONT** (tap to copy)\n"]
     for name, styled in make_fonts(text):
         lines.append(f"{name}\n`{styled}`\n")
     await update.message.reply_text("\n".join(lines), parse_mode=MD)
     return ConversationHandler.END
 
+
+
+# ---------- TIME CONVERTER (সিগন্যাল লিস্টের টাইম জোন বদলানো) ----------
+TOOL_WAIT_TCL, TOOL_WAIT_TCZ = range(404, 406)
+SESSION_ENDED_TC = "⌛ Session expired. Please press TIME CONVERTER again."
+_TZ_TOKEN_RE = re.compile(r"(?:UTC|GMT)\s*[+-]?\s*\d{1,2}(?::?\d{2})?", re.IGNORECASE)
+
+
+def _tc_keyboard():
+    opts = [("🇧🇩 Bangladesh (UTC+6)", 360), ("🇵🇰 Pakistan (UTC+5)", 300),
+            ("🇧🇷 Brazil (UTC-3)", -180), ("🇮🇳 India (UTC+5:30)", 330)]
+    btns = [btn(label, f"tc_tz:{v}", "primary") for label, v in opts]
+    return InlineKeyboardMarkup([btns[0:2], btns[2:4]])
+
+
+def convert_signal_list(raw: str, tz_to: int):
+    """সিগন্যাল লিস্টের সময়গুলো tz_to (মিনিট) এ বদলায়। (টেক্সট, বদলানো সময়ের সংখ্যা, tz_from, দিন বদলেছে কিনা)।
+    লিস্টে 'Timezone: UTC +6:00' লাইন থাকলে সেটাই সোর্স টাইম জোন, না থাকলে UTC+6।"""
+    lines = bn_to_en(raw).splitlines()
+    tz_from = 360
+    for ln in lines:
+        if re.search(r"time\s*zone", ln, re.IGNORECASE):
+            m = _TZ_TOKEN_RE.search(ln)
+            if m:
+                v = parse_tz_offset(m.group(0))
+                if v is not None:
+                    tz_from = v
+            break
+    delta = tz_to - tz_from
+    state = {"count": 0, "day": False}
+
+    def shift(m):
+        total = int(m.group(1)) * 60 + int(m.group(2)) + delta
+        if total // 1440 != 0:
+            state["day"] = True
+        total %= 1440
+        state["count"] += 1
+        return f"{total // 60:02d}:{total % 60:02d}"
+
+    sign = "+" if tz_to >= 0 else "-"
+    hh, mm = divmod(abs(tz_to), 60)
+    new_tz = f"UTC {sign}{hh}:{mm:02d}"
+    out = []
+    for ln in lines:
+        if re.search(r"time\s*zone", ln, re.IGNORECASE):
+            ln = _TZ_TOKEN_RE.sub(new_tz, ln)
+        else:
+            ln = TIME_RE.sub(shift, ln)
+        out.append(ln)
+    return "\n".join(out), state["count"], tz_from, state["day"]
+
+
+async def timeconv_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    context.user_data.pop("tc", None)
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text=("⏰ **TIME CONVERTER**\n\nSend your signal list (generated in UTC+6) and I will convert it to any time zone you choose.\n"
+              "Cancel: /cancel"),
+        parse_mode=MD)
+    return TOOL_WAIT_TCL
+
+
+async def timeconv_receive_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text or ""
+    if not TIME_RE.search(bn_to_en(text)):
+        await update.message.reply_text("❌ No time found in your message. Please send the signal list.")
+        return TOOL_WAIT_TCL
+    context.user_data["tc"] = {"text": text}
+    await update.message.reply_text(
+        "🌐 Which time zone do you want to convert to?\n\nTap a button or type it, e.g. +6, -3, +5:30",
+        reply_markup=_tc_keyboard())
+    return TOOL_WAIT_TCZ
+
+
+async def _timeconv_finish(chat_id, context, tz: int):
+    tc = context.user_data.pop("tc", None)
+    if not tc:
+        await context.bot.send_message(chat_id=chat_id, text=SESSION_ENDED_TC)
+        return
+    out, count, tz_from, day_changed = convert_signal_list(tc["text"], tz)
+    head = f"⏰ **TIME CONVERTER**\n🌐 {fmt_tz(tz_from)} → {fmt_tz(tz)} ({count} times converted)"
+    chunks = _split_msg(out.replace("`", "'"), 3500)
+    for i, ch in enumerate(chunks):
+        body = f"```\n{ch.strip()}\n```"
+        await context.bot.send_message(chat_id=chat_id, text=(head + "\n\n" if i == 0 else "") + body, parse_mode=MD)
+    if day_changed:
+        await context.bot.send_message(chat_id=chat_id, text="ℹ️ Some times moved to the previous/next day in the new time zone.")
+
+
+async def timeconv_tz_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not context.user_data.get("tc"):
+        await query.edit_message_text(SESSION_ENDED_TC)
+        return ConversationHandler.END
+    tz = int(query.data.split(":", 1)[1])
+    await query.edit_message_text(f"🌐 Time Zone: {fmt_tz(tz)}")
+    await _timeconv_finish(update.effective_chat.id, context, tz)
+    return ConversationHandler.END
+
+
+async def timeconv_tz_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.user_data.get("tc"):
+        await update.message.reply_text(SESSION_ENDED_TC)
+        return ConversationHandler.END
+    tz = parse_tz_offset(update.message.text or "")
+    if tz is None:
+        await update.message.reply_text("❌ Invalid time zone. Example: +6, -3, +5:30")
+        return TOOL_WAIT_TCZ
+    await update.message.reply_text(f"🌐 Time Zone: {fmt_tz(tz)}")
+    await _timeconv_finish(update.effective_chat.id, context, tz)
+    return ConversationHandler.END
 
 
 # ---------- ব্রোকার সিলেকশন গেট ----------
@@ -2959,7 +3136,7 @@ async def broker_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
-            text=f"{BROKER_FEATURES[data]}\n\n🏦 **কোন ব্রোকারের জন্য ব্যবহার করতে চান?**\nনিচের বাটন থেকে বেছে নিন:",
+            text=f"{BROKER_FEATURES[data]}\n\n🏦 **Which broker do you want to use?**\nChoose from the buttons below:",
             parse_mode=MD,
             reply_markup=broker_keyboard(data),
         )
@@ -2969,11 +3146,11 @@ async def broker_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(parts) == 3 and parts[1] in BROKERS and parts[2] in BROKER_FEATURES:
         context.user_data["broker"] = parts[1]
         try:
-            await q.edit_message_text(f"🏦 ব্রোকার: **{BROKERS[parts[1]]['name']}**", parse_mode=MD)
+            await q.edit_message_text(f"🏦 Broker: **{BROKERS[parts[1]]['name']}**", parse_mode=MD)
         except Exception:
             pass
         return          # এবার ফিচারের নিজের হ্যান্ডলার চলবে
-    await q.answer("❌ অবৈধ বাটন", show_alert=False)
+    await q.answer("❌ Invalid button", show_alert=False)
     raise ApplicationHandlerStop
 
 
@@ -3019,10 +3196,10 @@ async def cmd_setkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
     if update.effective_chat.type != "private":
-        await say("⚠️ বটের ইনবক্সে (private chat) কমান্ডটি দিন।")
+        await say("⚠️ Please use this command in the bot's private chat.")
         return
     if len(context.args) != 1:
-        await say("ব্যবহার: /setkey নতুন_API_KEY")
+        await say("Usage: /setkey NEW_API_KEY")
         return
 
     CHART_API_KEY = context.args[0].strip()    # সাথে সাথে কার্যকর
@@ -3032,20 +3209,20 @@ async def cmd_setkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
             json.dump({"key": CHART_API_KEY}, f)
     except OSError as e:
         logging.warning("api_key.json সেভ করা যায়নি: %s", e)
-        note = "\n⚠️ ফাইলে সেভ হয়নি, রিস্টার্ট হলে আবার দিতে হবে।"
+        note = "\n⚠️ Could not save to file; you will need to set it again after a restart."
 
     try:
         await asyncio.to_thread(fetch_candles_from_api, "EURUSD-OTC", "M1", 5)
-        status = "✅ API টেস্ট সফল।"
+        status = "✅ API test successful."
     except Exception:
-        status = "❌ API টেস্ট ব্যর্থ। Key ঠিক আছে কিনা দেখে আবার দিন।"
-    await say(f"🔑 Key আপডেট হয়েছে: {_mask_key(CHART_API_KEY)}\n{status}{note}")
+        status = "❌ API test failed. Check the key and try again."
+    await say(f"🔑 Key updated: {_mask_key(CHART_API_KEY)}\n{status}{note}")
 
 
 async def cmd_mykey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _owner_only(update):
         return
-    await update.message.reply_text(f"🔑 বর্তমান Key: {_mask_key(CHART_API_KEY)}")
+    await update.message.reply_text(f"🔑 Current key: {_mask_key(CHART_API_KEY)}")
 
 
 # =====================================================================
@@ -3068,19 +3245,60 @@ async def api_pair_names(otc: bool, limit: int = None):
     return await _orig_api_pair_names(otc, limit)
 
 
-async def top10_pairs(otc: bool):
-    """[(pair, payout)] টপ ১০। রিয়েল মার্কেট খোলা থাকলে সেই পেয়ারের OTC বাদ।"""
+PAIRS_PER_PAGE = 20
+
+
+async def open_pairs(otc: bool):
+    """[(pair, payout)] সব খোলা পেয়ার (payout বেশি আগে)। রিয়েল মার্কেট খোলা থাকলে সেই পেয়ারের OTC বাদ।"""
     data = await asyncio.to_thread(fetch_pairs_api)
     data = [p for p in data if p["pair"].split("_")[0].isupper()]
     items = _open_sorted(data, otc)
     if otc:
         real_open = {p["pair"].upper() for p in data if p.get("is_open") and not p.get("otc")}
         items = [p for p in items if p["pair"].split("_")[0].upper() not in real_open]
-    return [(bot_pair(p), p["payout"]) for p in items[:10]]
+    return [(bot_pair(p), p["payout"]) for p in items]
+
+
+async def top10_pairs(otc: bool):
+    """[(pair, payout)] টপ ১০। রিয়েল মার্কেট খোলা থাকলে সেই পেয়ারের OTC বাদ।"""
+    return (await open_pairs(otc))[:10]
 
 
 def _rows(buttons):
     return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+
+def _page_slice(pairs, page: int):
+    """(এই পেজের পেয়ার, ক্ল্যাম্প করা পেজ, মোট পেজ)"""
+    total = max(1, -(-len(pairs) // PAIRS_PER_PAGE))
+    page = max(0, min(page, total - 1))
+    return pairs[page * PAIRS_PER_PAGE:(page + 1) * PAIRS_PER_PAGE], page, total
+
+
+def _nav_row(prefix, page, total):
+    row = []
+    if page > 0:
+        row.append(btn("⬅ Prev", f"{prefix}{page - 1}", "primary"))
+    row.append(btn(f"{page + 1}/{total}", "noop", None))
+    if page < total - 1:
+        row.append(btn("Next ➡", f"{prefix}{page + 1}", "primary"))
+    return row
+
+
+def _live_keyboard(kind, pairs, page=None):
+    """page=None → টপ ১০ + 'সব পেয়ার' বাটন; page=n → সব খোলা পেয়ারের n নম্বর পেজ।"""
+    if page is None:
+        buttons = [btn(f"{p} {pay}%", f"lv:{kind}:{p}", "primary") for p, pay in pairs[:10]]
+        rows = _rows(buttons)
+        if len(pairs) > 10:
+            rows.append([btn(f"📋 ALL OPEN PAIRS ({len(pairs)})", f"lva:{kind}:0", "success")])
+        return InlineKeyboardMarkup(rows), None
+    chunk, page, total = _page_slice(pairs, page)
+    rows = _rows([btn(f"{p} {pay}%", f"lv:{kind}:{p}", "primary") for p, pay in chunk])
+    if total > 1:
+        rows.append(_nav_row(f"lva:{kind}:", page, total))
+    rows.append([btn("🔟 TOP 10", f"lvt:{kind}", "primary")])
+    return InlineKeyboardMarkup(rows), (page, total)
 
 
 # ---------- MARKET LIVE / OTC LIVE ----------
@@ -3088,19 +3306,19 @@ async def _show_live_pairs(update, context, otc: bool):
     await update.callback_query.answer()
     chat_id = update.effective_chat.id
     if not otc and bd_now().weekday() in (5, 6):
-        await context.bot.send_message(chat_id=chat_id, text="❌ রিয়েল মার্কেট এখন বন্ধ।")
+        await context.bot.send_message(chat_id=chat_id, text="❌ The real market is closed now.")
         return
     try:
-        pairs = await top10_pairs(otc)
+        pairs = await open_pairs(otc)
     except Exception:
         pairs = []
     if not pairs:
         await context.bot.send_message(chat_id=chat_id, text=STB_API_ERROR)
         return
     kind = "o" if otc else "r"
-    buttons = [btn(f"{p} {pay}%", f"lv:{kind}:{p}", "primary") for p, pay in pairs]
-    await context.bot.send_message(chat_id=chat_id, text="📊 পেয়ার বেছে নিন:",
-                                   reply_markup=InlineKeyboardMarkup(_rows(buttons)))
+    markup, _ = _live_keyboard(kind, pairs)
+    await context.bot.send_message(chat_id=chat_id, text="📊 Choose a pair (top 10 by payout):",
+                                   reply_markup=markup)
 
 
 async def real_live_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3112,13 +3330,34 @@ async def otc_live_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------- FUTURE SIGNAL (একাধিক পেয়ার) ----------
+def _fs_visible(context):
+    """এই মুহূর্তে স্ক্রিনে দেখানো পেয়ার, (পেজ, মোট পেজ বা None)।"""
+    pool = context.user_data.get("fs_pool", [])
+    view = context.user_data.get("fs_view", "top")
+    if view == "top":
+        return pool[:10], None
+    chunk, page, total = _page_slice(pool, int(view))
+    context.user_data["fs_view"] = page
+    return chunk, (page, total)
+
+
 def _fs_keyboard(context):
     selected = context.user_data.get("fs_sel", [])
+    pool = context.user_data.get("fs_pool", [])
+    visible, pg = _fs_visible(context)
     buttons = [btn(f"{'✅ ' if p in selected else ''}{p} {pay}%", f"fsp:{p}",
                    "success" if p in selected else "primary")
-               for p, pay in context.user_data.get("fs_list", [])]
+               for p, pay in visible]
     rows = _rows(buttons)
-    rows.append([btn("সব সিলেক্ট", "fsp:ALL", None), btn("মুছুন", "fsp:NONE", "danger")])
+    if pg and pg[1] > 1:
+        rows.append(_nav_row("fsp:PG:", pg[0], pg[1]))
+    rows.append([btn("Select all" if pg is None else "Select page", "fsp:ALL", None),
+                 btn("Clear", "fsp:NONE", "danger")])
+    if pg is None:
+        if len(pool) > 10:
+            rows.append([btn(f"📋 ALL OPEN PAIRS ({len(pool)})", "fsp:VIEWALL", "primary")])
+    else:
+        rows.append([btn("🔟 TOP 10", "fsp:TOP", "primary")])
     rows.append([btn(f"DONE ({len(selected)})", "fsp:DONE", "success")])
     return InlineKeyboardMarkup(rows)
 
@@ -3129,25 +3368,25 @@ async def fs_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     mode = "real" if feature_of(query.data) == "future_signal" else "otc"
     if mode == "real" and bd_now().weekday() in (5, 6):
-        await context.bot.send_message(chat_id=chat_id, text="❌ রিয়েল মার্কেট এখন বন্ধ।")
+        await context.bot.send_message(chat_id=chat_id, text="❌ The real market is closed now.")
         return ConversationHandler.END
     try:
-        pairs = await top10_pairs(mode == "otc")
+        pairs = await open_pairs(mode == "otc")
     except Exception:
         pairs = []
     if not pairs:
         await context.bot.send_message(chat_id=chat_id, text=STB_API_ERROR)
         return ConversationHandler.END
-    context.user_data.update(mode=mode, fs_list=pairs, fs_sel=[])
+    context.user_data.update(mode=mode, fs_pool=pairs, fs_list=pairs[:10], fs_sel=[], fs_view="top")
     await context.bot.send_message(chat_id=chat_id,
-                                   text="📊 এক বা একাধিক পেয়ার সিলেক্ট করে DONE চাপুন:",
+                                   text="📊 Select one or more pairs, then tap DONE:",
                                    reply_markup=_fs_keyboard(context))
     return START_TIME
 
 
 async def get_start_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.user_data.get("fs_sel"):
-        await update.message.reply_text("❌ আগে উপরের বাটন থেকে পেয়ার সিলেক্ট করুন।")
+        await update.message.reply_text("❌ Please select pairs from the buttons above first.")
         return START_TIME
     context.user_data["start_time"] = bn_to_en(update.message.text).strip()
     await update.message.reply_text("🔹 Send END time (HH:MM)\nExample: 17:00")
@@ -3168,35 +3407,41 @@ async def get_days_count(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if end_dt <= start_dt:
         end_dt += timedelta(days=1)
 
-    wait = await update.message.reply_text("🌀 সিলেক্ট করা পেয়ার বিশ্লেষণ হচ্ছে...")
+    wait = await update.message.reply_text("🌀 Analyzing the selected pairs...")
     found, skipped = [], []
-    for p in context.user_data.get("fs_sel", []):
-        try:
-            candles = await asyncio.to_thread(fetch_candles_from_api, p, "M1", 100, cur_broker(context))
-            direction = analyze_strategy(candles)["direction"]
-        except Exception:
-            direction = None
+    sem = asyncio.Semaphore(5)
+    broker_key = cur_broker(context)
+
+    async def _analyze(p):
+        async with sem:
+            try:
+                candles = await asyncio.to_thread(fetch_candles_from_api, p, "M1", 100, broker_key)
+                return p, analyze_strategy(candles)["direction"]
+            except Exception:
+                return p, None
+
+    for p, direction in await asyncio.gather(*(_analyze(x) for x in context.user_data.get("fs_sel", []))):
         if direction:
             found.append((p, direction))
         else:
             skipped.append(p)
     await wait.delete()
     if not found:
-        await update.message.reply_text("⏸ সিলেক্ট করা কোনো পেয়ারে এখন সিগন্যাল মেলেনি (বা ডাটা পাওয়া যায়নি)।")
+        await update.message.reply_text("⏸ No signal on the selected pairs right now.")
         return ConversationHandler.END
 
     lines, t, i = [], start_dt, 0
     while t < end_dt and len(lines) < 20:
         p, direction = found[i % len(found)]
         lines.append(f"M1;{p};{t.strftime('%H:%M')};{direction}")
-        t += timedelta(minutes=6)
+        t += timedelta(minutes=random.randint(2, 12))     # নির্দিষ্ট দূরত্ব নয়, প্রতিবার আলাদা গ্যাপ
         i += 1
     header = "REAL MARKET SIGNALS" if mode == "real" else "OTC FUTURE SIGNALS"
     body = "\n".join(lines)
     text = (f"```\n✅ {header}\n🌈 PREMIUM SIGNALS SWIFT AI\n📅 Date: {start_dt.strftime('%d.%m.%Y')}\n"
             f"🌐 Timezone: UTC +6:00\n\n{body}\n```")
     if skipped:
-        text += "\n⏸ সিগন্যাল মেলেনি: " + ", ".join(skipped)
+        text += "\n⏸ No signal: " + ", ".join(skipped)
     await update.message.reply_text(text, parse_mode=constants.ParseMode.MARKDOWN)
     return ConversationHandler.END
 
@@ -3205,6 +3450,33 @@ async def get_days_count(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data or ""
+
+    if data == "noop":
+        await query.answer()
+        return
+
+    if data.startswith("lva:") or data.startswith("lvt:"):
+        await query.answer()
+        parts = data.split(":")
+        kind = parts[1]
+        try:
+            pairs = await open_pairs(kind == "o")
+        except Exception:
+            pairs = []
+        if not pairs:
+            await context.bot.send_message(chat_id=update.effective_chat.id, text=STB_API_ERROR)
+            return
+        if parts[0] == "lvt":
+            markup, _ = _live_keyboard(kind, pairs)
+            text = "📊 Choose a pair (top 10 by payout):"
+        else:
+            markup, pg = _live_keyboard(kind, pairs, int(parts[2]))
+            text = f"📋 All open pairs ({len(pairs)}) — page {pg[0] + 1}/{pg[1]}\nChoose a pair:"
+        try:
+            await query.edit_message_text(text, reply_markup=markup)
+        except BadRequest:
+            pass
+        return
 
     if data.startswith("lv:"):
         _, kind, pair = data.split(":", 2)
@@ -3218,23 +3490,34 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("fsp:"):
         choice = data[4:]
         selected = context.user_data.setdefault("fs_sel", [])
-        names = [p for p, _ in context.user_data.get("fs_list", [])]
+        names = [p for p, _ in context.user_data.get("fs_pool", [])]
         if not names:
-            await query.answer("সেশন শেষ, আবার মেনু থেকে শুরু করুন।", show_alert=True)
+            await query.answer("Session expired, please start again from the menu.", show_alert=True)
             return
         if choice == "DONE":
             if not selected:
-                await query.answer("কমপক্ষে ১টি পেয়ার সিলেক্ট করুন।", show_alert=True)
+                await query.answer("Please select at least 1 pair.", show_alert=True)
                 return
             await query.answer()
-            await query.edit_message_text("✅ সিলেক্ট হয়েছে: " + ", ".join(selected))
+            await query.edit_message_text("✅ Selected: " + ", ".join(selected))
             await context.bot.send_message(chat_id=update.effective_chat.id,
                                            text="🔹 Send START time (HH:MM)\nExample: 09:00")
             return
         await query.answer()
         before = list(selected)
+        if choice in ("VIEWALL", "TOP") or choice.startswith("PG:"):
+            context.user_data["fs_view"] = ("top" if choice == "TOP"
+                                            else 0 if choice == "VIEWALL" else int(choice[3:]))
+            try:
+                await query.edit_message_reply_markup(reply_markup=_fs_keyboard(context))
+            except BadRequest:
+                pass
+            return
         if choice == "ALL":
-            selected[:] = names
+            visible, _pg = _fs_visible(context)
+            for p, _pay in visible:
+                if p not in selected:
+                    selected.append(p)
         elif choice == "NONE":
             selected.clear()
         elif choice in selected:
@@ -3323,19 +3606,23 @@ def main():
             CallbackQueryHandler(swap_start, pattern='^swap$'),
             CallbackQueryHandler(formatter_start, pattern='^formatter$'),
             CallbackQueryHandler(font_start, pattern='^text_font$'),
+            CallbackQueryHandler(timeconv_start, pattern='^time_conv$'),
         ],
         states={
             TOOL_WAIT_CHK2: [MessageHandler(filters.TEXT & ~filters.COMMAND, checker2_receive)],
             TOOL_WAIT_SWAP: [MessageHandler(filters.TEXT & ~filters.COMMAND, swap_receive)],
             TOOL_WAIT_FORMAT: [MessageHandler(filters.TEXT & ~filters.COMMAND, formatter_receive)],
             TOOL_WAIT_FONT: [MessageHandler(filters.TEXT & ~filters.COMMAND, font_receive)],
+            TOOL_WAIT_TCL: [MessageHandler(filters.TEXT & ~filters.COMMAND, timeconv_receive_list)],
+            TOOL_WAIT_TCZ: [
+                CallbackQueryHandler(timeconv_tz_cb, pattern='^tc_tz:'),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, timeconv_tz_text),
+            ],
         },
         fallbacks=[CommandHandler('cancel', cancel_cmd)],
         allow_reentry=True,
     )
 
-    gate_pattern = r'^(bk:.*|' + '|'.join(sorted(BROKER_FEATURES)) + r')$'
-    app.add_handler(CallbackQueryHandler(broker_gate, pattern=gate_pattern), group=-1)
     app.add_handler(login_h)
     app.add_handler(checker_h)
     app.add_handler(signal_h)
