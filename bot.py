@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timedelta, timezone
 import asyncio
 import io
+import math
 import html
 import json
 import os
@@ -13,7 +14,7 @@ import requests
 import gc
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")  # tesseract একটাই থ্রেড ব্যবহার করবে
 import pytesseract
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, constants
 from telegram.error import BadRequest, NetworkError
 from telegram.request import HTTPXRequest
@@ -1242,199 +1243,436 @@ def _chart_clean_title(text: str) -> str:
 
 _FONT_CACHE = {}
 
-
 def _chart_font(size: int, bold: bool = False):
-    """হালকা ফন্ট লোডার: সিস্টেম ফন্ট পেলে সেটা, না পেলে Pillow-র বিল্ট-ইন ফন্ট।"""
-    from PIL import ImageFont
     key = (size, bold)
     if key in _FONT_CACHE:
         return _FONT_CACHE[key]
-    names = (["DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "Arial Bold.ttf", "arialbd.ttf"] if bold
-             else ["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "Arial.ttf", "arial.ttf"])
+    names = (["Orbitron-Bold.ttf", "Rajdhani-Bold.ttf", "Poppins-Bold.ttf", "Inter-Bold.ttf", "Roboto-Bold.ttf",
+              "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "arialbd.ttf"] if bold else
+             ["Rajdhani-Medium.ttf", "Poppins-Medium.ttf", "Poppins-Regular.ttf", "Inter-Regular.ttf",
+              "Roboto-Regular.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "arial.ttf"])
     font = None
     for nm in names:
         try:
-            font = ImageFont.truetype(nm, size)
-            break
+            font = ImageFont.truetype(nm, size); break
         except Exception:
             continue
     if font is None:
-        try:
-            font = ImageFont.load_default(size=size)
-        except TypeError:
-            font = ImageFont.load_default()
+        try: font = ImageFont.load_default(size=size)
+        except TypeError: font = ImageFont.load_default()
     _FONT_CACHE[key] = font
     return font
 
 
-def generate_chart_image(candles: list, pair_label: str, title_suffix: str, highlight_idx=None, tz_minutes: int = 360) -> io.BytesIO:
-    """matplotlib/numpy ছাড়া শুধু Pillow দিয়ে চার্ট — খুব কম RAM ও CPU লাগে।"""
-    from PIL import ImageDraw
-
-    plot_candles = candles[-35:] if len(candles) > 35 else candles
+def generate_chart_image(candles: list, pair_label: str, title_suffix: str, highlight_idx=None,
+                         tz_minutes: int = 360, confidence=None, entry_time=None) -> io.BytesIO:
+    """CYBER-HUD থিম: ঘোস্ট ক্যান্ডেল + রাডার রিং + ক্রসহেয়ার + কনফিডেন্স গেজ। আউটপুট 1920x1080।"""
+    plot_candles = candles[-28:] if len(candles) > 28 else candles
     offset = max(0, len(candles) - len(plot_candles))
     ov = strategy_overlays(candles)
-    if highlight_idx is None:
-        hl = set()
-    elif isinstance(highlight_idx, (list, set, tuple)):
-        hl = set(highlight_idx)
+    if highlight_idx is None: hl = set()
+    elif isinstance(highlight_idx, (list, set, tuple)): hl = set(highlight_idx)
+    else: hl = {highlight_idx}
+
+    W, H, S = 1280, 720, 2
+    OUT = (1920, 1080)
+    k = lambda v: int(round(v * S))
+
+    CYAN, AMBER, VIOLET = (0, 229, 255), (255, 176, 32), (150, 100, 255)
+    GREEN, RED = (24, 255, 160), (255, 60, 100)
+    TXT, MUTED = (222, 232, 250), (110, 128, 165)
+
+    # ---------- সিগন্যালের ধরন ----------
+    raw = title_suffix or ""
+    is_loss = raw.upper().startswith("LOSS")
+    if is_loss:
+        m = re.search(r"\((.*?)\)", raw)
+        inner = m.group(1) if m else raw
+        dm = re.search(r"\b(CALL|PUT|BUY|SELL|UP|DOWN)\b", inner, re.I)
+        direction = dm.group(1).upper() if dm else ""
+        badge_label, badge_main = "LOSS CANDLE", (direction or "LOSS")
+        _tm = re.search(r"\d{1,2}:\d{2}", inner)
+        if _tm and not entry_time:
+            entry_time = _tm.group(0)
     else:
-        hl = {highlight_idx}
+        clean = re.sub(r"[\U00010000-\U0010FFFF\u2600-\u27BF\ufe0f▲▼]", "", raw).strip()
+        clean = re.sub(r"(?i)^signal\s*:?\s*", "", clean).strip()
+        dm = re.search(r"\b(CALL|PUT|BUY|SELL|UP|DOWN)\b", clean, re.I)
+        direction = dm.group(1).upper() if dm else ""
+        badge_label, badge_main = "AI SIGNAL", (direction or clean or "SIGNAL")
+    is_up = direction in ("CALL", "BUY", "UP")
+    is_down = direction in ("PUT", "SELL", "DOWN")
+    ACC = RED if is_loss else (GREEN if is_up else (RED if is_down else AMBER))
 
-    W, H = 1040, 585
-    BG_TOP, BG_BOT = (11, 18, 38), (4, 6, 13)
-    GOLD, GREEN, RED = (245, 197, 66), (0, 230, 138), (255, 77, 109)
+    conf_val = None
+    if confidence is not None:
+        mm = re.search(r"(\d+(?:\.\d+)?)", str(confidence))
+        if mm:
+            conf_val = max(0.0, min(100.0, float(mm.group(1))))
 
-    # --- গ্র্যাডিয়েন্ট ব্যাকগ্রাউন্ড ---
-    img = Image.new("RGBA", (W, H), BG_BOT + (255,))
-    d = ImageDraw.Draw(img)
-    for y in range(H):
-        t = y / (H - 1)
-        d.line([(0, y), (W, y)], fill=tuple(int(BG_TOP[i] + (BG_BOT[i] - BG_TOP[i]) * t) for i in range(3)) + (255,))
+    def layer():
+        return Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
 
-    # --- ওয়াটারমার্ক (আলাদা স্বচ্ছ লেয়ারে) ---
-    def stamp(text, cx, cy, size, color, alpha, angle=22):
-        f = _chart_font(size, True)
-        tmp = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        td = ImageDraw.Draw(tmp)
-        bb = td.textbbox((0, 0), text, font=f)
-        tw, th = bb[2] - bb[0], bb[3] - bb[1]
-        txt = Image.new("RGBA", (tw + 20, th + 20), (0, 0, 0, 0))
-        ImageDraw.Draw(txt).text((10 - bb[0], 10 - bb[1]), text, font=f, fill=color + (int(255 * alpha),))
-        txt = txt.rotate(angle, expand=True, resample=Image.BICUBIC)
-        tmp.alpha_composite(txt, (int(cx * W - txt.width / 2), int(cy * H - txt.height / 2)))
-        return tmp
+    def merge(base, lay):
+        return Image.alpha_composite(base, lay)
 
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    layer = Image.alpha_composite(layer, stamp(CHART_WATERMARK, 0.5, 0.5, 118, GOLD, 0.11))
-    for (x, y) in [(0.17, 0.20), (0.83, 0.78), (0.17, 0.78), (0.83, 0.20)]:
-        layer = Image.alpha_composite(layer, stamp(CHART_WATERMARK, x, y, 28, (255, 255, 255), 0.05))
-    ld = ImageDraw.Draw(layer)
-    ld.rounded_rectangle([8, 7, W - 8, H - 7], radius=14, outline=GOLD + (190,), width=2)
-    img = Image.alpha_composite(img, layer)
-    d = ImageDraw.Draw(img)
+    def dashed(dr, p0, p1, dash, gap, fill, width):
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        dist = math.hypot(dx, dy)
+        if dist == 0: return
+        ux, uy = dx / dist, dy / dist
+        pos = 0.0
+        while pos < dist:
+            e = min(dist, pos + dash)
+            dr.line([(p0[0] + ux * pos, p0[1] + uy * pos), (p0[0] + ux * e, p0[1] + uy * e)], fill=fill, width=width)
+            pos += dash + gap
 
-    # --- চার্ট এরিয়া ---
-    L, R_, T, B = int(W * 0.075), int(W * 0.915), int(H * 0.18), int(H * 0.88)
+    def hexagon(cx, cy, r):
+        return [(cx + r * math.cos(math.radians(60 * i - 30)), cy + r * math.sin(math.radians(60 * i - 30))) for i in range(6)]
+
+    # ---------- ব্যাকগ্রাউন্ড ----------
+    BG_A, BG_B = (6, 12, 26), (2, 4, 11)
+    strip = Image.new("RGB", (1, 256))
+    strip.putdata([tuple(int(BG_A[i] + (BG_B[i] - BG_A[i]) * y / 255) for i in range(3)) for y in range(256)])
+    img = strip.resize((W * S, H * S), Image.BILINEAR).convert("RGBA")
+
+    gw, gh = W // 4, H // 4
+    glow = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
+    gg = ImageDraw.Draw(glow)
+    gg.ellipse([-gw * 0.2, gh * 0.55, gw * 0.5, gh * 1.45], fill=CYAN + (85,))
+    gg.ellipse([gw * 0.50, gh * 0.15, gw * 0.98, gh * 0.95], fill=ACC + (46,))
+    gg.ellipse([gw * 0.7, -gh * 0.4, gw * 1.2, gh * 0.3], fill=VIOLET + (70,))
+    glow = glow.filter(ImageFilter.GaussianBlur(24)).resize(img.size, Image.BICUBIC)
+    img = merge(img, glow); del glow
+
+    # হেক্স গ্রিড
+    hx = layer(); hd_ = ImageDraw.Draw(hx)
+    r_h = k(24)
+    dx_, dy_ = r_h * math.sqrt(3), r_h * 1.5
+    row = 0; yy = 0
+    while yy < H * S + r_h:
+        xx = (dx_ / 2) if row % 2 else 0
+        while xx < W * S + r_h:
+            hd_.polygon(hexagon(xx, yy, r_h), outline=(120, 170, 255, 13))
+            xx += dx_
+        yy += dy_; row += 1
+    img = merge(img, hx); del hx
+
+    # ---------- জ্যামিতি ----------
+    L, R_, RF = int(W * 0.050), int(W * 0.640), int(W * 0.775)
+    T, B = int(H * 0.300), int(H * 0.855)
     n = len(plot_candles)
     lo = min(float(c["low"]) for c in plot_candles)
     hi = max(float(c["high"]) for c in plot_candles)
-    pad = (hi - lo) * 0.10 or 1e-6
+    pad = (hi - lo) * 0.20 or 1e-6
     ymin, ymax = lo - pad, hi + pad
+    px = lambda i: (L + (i + 0.5) / n * (R_ - L)) * S
+    py = lambda v: (B - (v - ymin) / (ymax - ymin) * (B - T)) * S
+    step_x = (R_ - L) / n * S
+    f_ax = _chart_font(k(12))
 
-    def px(i):
-        return L + (i + 1) / (n + 1) * (R_ - L)
+    # প্লট ফ্রেম (গ্লাস)
+    pl = layer(); pd = ImageDraw.Draw(pl)
+    pd.rounded_rectangle([k(L - 12), k(T - 22), k(RF + 62), k(B + 38)], radius=k(10), fill=(3, 8, 22, 150),
+                         outline=(255, 255, 255, 22), width=k(1))
+    # ভবিষ্যৎ জোনের আলাদা প্যানেল
+    pd.rectangle([k(R_) + step_x / 2, k(T - 22), k(RF), k(B + 38)], fill=ACC + (7,))
+    img = merge(img, pl); del pl
 
-    def py(v):
-        return B - (v - ymin) / (ymax - ymin) * (B - T)
+    # ওয়াটারমার্ক
+    def stamp(lay, text, cx, cy, size, color, alpha, angle):
+        f = _chart_font(k(size), True)
+        bb = ImageDraw.Draw(lay).textbbox((0, 0), text, font=f)
+        t = Image.new("RGBA", (bb[2] - bb[0] + k(20), bb[3] - bb[1] + k(20)), (0, 0, 0, 0))
+        ImageDraw.Draw(t).text((k(10) - bb[0], k(10) - bb[1]), text, font=f, fill=color + (int(255 * alpha),))
+        t = t.rotate(angle, expand=True, resample=Image.BICUBIC)
+        lay.alpha_composite(t, (int(cx * W * S - t.width / 2), int(cy * H * S - t.height / 2)))
+    wm = layer(); stamp(wm, CHART_WATERMARK, 0.34, 0.60, 104, (255, 255, 255), 0.05, 16)
+    img = merge(img, wm); del wm
 
-    step_x = (R_ - L) / (n + 1)
-    f_small = _chart_font(11)
+    # স্ক্যানলাইন
+    sl = layer(); sd = ImageDraw.Draw(sl)
+    for y in range(0, H * S, k(4)):
+        sd.line([(0, y), (W * S, y)], fill=(0, 0, 0, 34), width=k(1.2))
+    img = merge(img, sl); del sl
 
-    # গ্রিড + Y লেবেল
-    for k in range(5):
-        v = ymin + (ymax - ymin) * k / 4
-        y = py(v)
-        for x in range(L, R_, 8):
-            d.point((x, y), fill=(60, 72, 100, 255))
-        d.text((L - 6, y), f"{v:g}", font=f_small, fill=(139, 154, 184, 255), anchor="rm")
-
-    # X লেবেল
+    # ---------- গ্রিড + স্কেল ----------
+    gl = layer(); gd = ImageDraw.Draw(gl)
+    for j in range(6):
+        y = py(ymin + (ymax - ymin) * j / 5)
+        dashed(gd, (k(L), y), (k(RF), y), k(3), k(9), (255, 255, 255, 30), k(1))
+    img = merge(img, gl); del gl
+    d = ImageDraw.Draw(img)
+    closes = [float(c["close"]) for c in plot_candles]
+    ly = py(closes[-1])
+    for j in range(6):
+        v = ymin + (ymax - ymin) * j / 5
+        if abs(py(v) - ly) < k(18): continue
+        d.line([(k(RF), py(v)), (k(RF) + k(6), py(v))], fill=MUTED + (255,), width=k(1.2))
+        d.text((k(RF) + k(12), py(v)), f"{v:g}", font=f_ax, fill=MUTED + (255,), anchor="lm")
     step = max(1, n // 6)
     for i in range(0, n, step):
         dt = candle_local_datetime(plot_candles[i].get("time"), tz_minutes)
-        lab = dt.strftime("%H:%M") if dt else str(plot_candles[i].get("time", i))[-5:]
-        d.text((px(i), B + 16), lab, font=f_small, fill=(139, 154, 184, 255), anchor="mm")
+        if dt:
+            d.line([(px(i), k(B)), (px(i), k(B) + k(6))], fill=MUTED + (255,), width=k(1.2))
+            d.text((px(i), k(B) + k(20)), dt.strftime("%H:%M"), font=f_ax, fill=MUTED + (255,), anchor="mm")
 
-    # হাইলাইট ব্যান্ড (স্বচ্ছ)
-    hl_layer = None
+    # ---------- S/R + হাইলাইট ----------
+    zl = layer(); zd = ImageDraw.Draw(zl)
+    half_tol = ov["tol"] / 2 if ov["tol"] else 0
+    for levels, zc in ((ov["sup"], (0, 230, 150)), (ov["res"], (255, 90, 130))):
+        for lv in levels:
+            if lv + half_tol < ymin or lv - half_tol > ymax: continue
+            y1 = max(k(T), py(lv + half_tol)); y2 = min(k(B), py(lv - half_tol))
+            if y2 - y1 < k(3): y1, y2 = max(k(T), py(lv) - k(2)), min(k(B), py(lv) + k(2))
+            zd.rectangle([k(L), y1, k(RF), y2], fill=zc + (28,))
+            dashed(zd, (k(L), y1), (k(RF), y1), k(8), k(6), zc + (150,), k(1.2))
+            dashed(zd, (k(L), y2), (k(RF), y2), k(8), k(6), zc + (150,), k(1.2))
     for idx in range(n):
         if offset + idx in hl:
-            if hl_layer is None:
-                hl_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            ImageDraw.Draw(hl_layer).rectangle([px(idx) - step_x / 2, T, px(idx) + step_x / 2, B], fill=GOLD + (42,))
-    if hl_layer is not None:
-        img = Image.alpha_composite(img, hl_layer)
+            x = px(idx)
+            zd.rectangle([x - step_x * 0.5, k(T) - k(10), x + step_x * 0.5, k(B) + k(10)], fill=AMBER + (34,))
+            for (cx_, cy_, sx_, sy_) in ((x - step_x * .5, k(T) - k(10), 1, 1), (x + step_x * .5, k(T) - k(10), -1, 1),
+                                         (x - step_x * .5, k(B) + k(10), 1, -1), (x + step_x * .5, k(B) + k(10), -1, -1)):
+                zd.line([(cx_, cy_), (cx_ + sx_ * k(10), cy_)], fill=AMBER + (255,), width=k(2))
+                zd.line([(cx_, cy_), (cx_, cy_ + sy_ * k(10))], fill=AMBER + (255,), width=k(2))
+    img = merge(img, zl); del zl
+
+    # ---------- EMA ----------
+    if ov["e7"] and ov["e21"]:
+        series = ((ov["e21"][offset:], VIOLET), (ov["e7"][offset:], AMBER))
+        g = layer(); gd2 = ImageDraw.Draw(g)
+        for s_, col in series:
+            gd2.line([(px(i), py(v)) for i, v in enumerate(s_)], fill=col + (190,), width=k(5), joint="curve")
+        g = g.filter(ImageFilter.GaussianBlur(k(5)))
+        img = merge(img, g); del g
         d = ImageDraw.Draw(img)
+        for s_, col in series:
+            d.line([(px(i), py(v)) for i, v in enumerate(s_)], fill=col + (255,), width=k(2.2), joint="curve")
 
-    # Support / Resistance জোন (ক্যান্ডেলের পিছনে স্বচ্ছ ব্যান্ড, কোনো লেখা ছাড়া)
-    zl = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    zd = ImageDraw.Draw(zl)
-    half_tol = ov["tol"] / 2 if ov["tol"] else 0
-    for levels, zc in ((ov["sup"], (0, 200, 120)), (ov["res"], (255, 90, 110))):
-        for lv in levels:
-            if lv + half_tol < ymin or lv - half_tol > ymax:
-                continue
-            y_top = max(T, py(lv + half_tol))
-            y_bot = min(B, py(lv - half_tol))
-            if y_bot - y_top < 3:
-                y_top, y_bot = max(T, py(lv) - 2), min(B, py(lv) + 2)
-            zd.rectangle([L, y_top, R_, y_bot], fill=zc + (46,), outline=zc + (120,))
-    img = Image.alpha_composite(img, zl)
-    d = ImageDraw.Draw(img)
-
-    # ক্যান্ডেল
-    closes = []
-    half = max(2, step_x * 0.30)
+    # ---------- নিয়ন-টিউব ক্যান্ডেল ----------
+    half = max(k(2.5), step_x * 0.26)
+    cg = layer(); cgd = ImageDraw.Draw(cg)
+    ct = layer(); ctd = ImageDraw.Draw(ct)
+    geo = []
     for idx, c in enumerate(plot_candles):
         o, h, l, cl = float(c["open"]), float(c["high"]), float(c["low"]), float(c["close"])
-        closes.append(cl)
         col = GREEN if cl >= o else RED
         x = px(idx)
-        d.line([(x, py(h)), (x, py(l))], fill=col + (255,), width=2)
         y1, y2 = py(max(o, cl)), py(min(o, cl))
-        if y2 - y1 < 2:
-            y2 = y1 + 2
-        d.rectangle([x - half, y1, x + half, y2], fill=col + (255,))
+        if y2 - y1 < k(3): y2 = y1 + k(3)
+        geo.append((x, py(h), py(l), y1, y2, col))
+        cgd.rounded_rectangle([x - half, y1, x + half, y2], radius=k(3), outline=col + (220,), width=k(3))
+        cgd.line([(x, py(h)), (x, py(l))], fill=col + (200,), width=k(3))
+        ctd.rounded_rectangle([x - half, y1, x + half, y2], radius=k(3), fill=col + (70,), outline=col + (255,), width=k(1.8))
+        ctd.line([(x, py(h)), (x, y1)], fill=col + (255,), width=k(1.6))
+        ctd.line([(x, y2), (x, py(l))], fill=col + (255,), width=k(1.6))
+        for yy_ in (py(h), py(l)):
+            ctd.ellipse([x - k(2.4), yy_ - k(2.4), x + k(2.4), yy_ + k(2.4)], fill=col + (255,))
+        # কোর লাইন (টিউবের ভেতরের উজ্জ্বল রেখা)
+        ctd.line([(x, y1 + k(2)), (x, y2 - k(2))], fill=(255, 255, 255, 120), width=k(1.2))
+    cg = cg.filter(ImageFilter.GaussianBlur(k(5)))
+    img = merge(img, cg); img = merge(img, ct); del cg, ct
+    d = ImageDraw.Draw(img)
+    for idx in range(n):
         if offset + idx in hl:
-            for yy in range(int(T), int(B), 10):
-                d.line([(x, yy), (x, yy + 5)], fill=GOLD + (255,), width=2)
-            my = py(h) - 14
-            d.polygon([(x - 7, my - 6), (x + 7, my - 6), (x, my + 6)], fill=GOLD + (255,), outline=(0, 0, 0, 255))
+            x, yh = geo[idx][0], geo[idx][1]
+            my = yh - k(20)
+            d.polygon([(x - k(9), my - k(9)), (x + k(9), my - k(9)), (x, my + k(5))], fill=AMBER + (255,))
 
-    # EMA 7 (সোনালি) ও EMA 21 (নীল) — স্ট্র্যাটেজির লাইন
-    if ov["e7"] and ov["e21"]:
-        e7p = ov["e7"][offset:]
-        e21p = ov["e21"][offset:]
-        d.line([(px(i), py(v)) for i, v in enumerate(e21p)], fill=(90, 170, 255, 255), width=3, joint="curve")
-        d.line([(px(i), py(v)) for i, v in enumerate(e7p)], fill=GOLD + (255,), width=3, joint="curve")
-
-    # Rejection চিহ্ন (শেষ ক্যান্ডেলের উইকে ডায়মন্ড)
     if ov["rej"]:
         lc = plot_candles[-1]
-        ry = py(float(lc["low"])) + 12 if ov["rej"] == "CALL" else py(float(lc["high"])) - 12
-        rx = px(n - 1)
-        d.polygon([(rx, ry - 7), (rx + 7, ry), (rx, ry + 7), (rx - 7, ry)],
-                  fill=(255, 255, 255, 255), outline=(0, 0, 0, 255))
+        ry = py(float(lc["low"])) + k(16) if ov["rej"] == "CALL" else py(float(lc["high"])) - k(16)
+        rx = px(n - 1); r = k(7)
+        d.polygon([(rx, ry - r), (rx + r, ry), (rx, ry + r), (rx - r, ry)], fill=(255, 255, 255, 255), outline=ACC + (255,))
 
-    # শেষ প্রাইস লাইন ও ট্যাগ
+    # ---------- শেষ প্রাইসে ক্রসহেয়ার/রেটিকল ----------
     last = closes[-1]
-    last_col = GREEN if last >= float(plot_candles[-1]["open"]) else RED
-    ly = py(last)
-    for x in range(L, R_, 10):
-        d.line([(x, ly), (x + 4, ly)], fill=last_col + (255,), width=1)
-    tag = f"{last:g}"
-    f_tag = _chart_font(12, True)
-    tb = d.textbbox((R_ + 6, ly), tag, font=f_tag, anchor="lm")
-    d.rounded_rectangle([tb[0] - 4, tb[1] - 3, tb[2] + 4, tb[3] + 3], radius=4, fill=last_col + (255,))
-    d.text((R_ + 6, ly), tag, font=f_tag, fill=(0, 0, 0, 255), anchor="lm")
+    lcol = GREEN if last >= float(plot_candles[-1]["open"]) else RED
+    lx0 = px(n - 1)
+    rt = layer(); rtd = ImageDraw.Draw(rt)
+    rr = k(13)
+    rtd.ellipse([lx0 - rr, ly - rr, lx0 + rr, ly + rr], outline=CYAN + (255,), width=k(1.6))
+    for (a_, b_, c_, e_) in ((-1, 0, 1, 0), (0, -1, 0, 1)):
+        rtd.line([(lx0 + a_ * (rr + k(6)), ly + b_ * (rr + k(6))), (lx0 + a_ * (rr - k(5)), ly + b_ * (rr - k(5)))], fill=CYAN + (255,), width=k(1.6))
+        rtd.line([(lx0 + c_ * (rr + k(6)), ly + e_ * (rr + k(6))), (lx0 + c_ * (rr - k(5)), ly + e_ * (rr - k(5)))], fill=CYAN + (255,), width=k(1.6))
+    dashed(rtd, (lx0 + rr + k(8), ly), (k(RF), ly), k(6), k(5), lcol + (220,), k(1.3))
+    img = merge(img, rt); del rt
+    d = ImageDraw.Draw(img)
+    tag = f"{last:g}"; ft = _chart_font(k(13), True)
+    tb = d.textbbox((k(RF) + k(12), ly), tag, font=ft, anchor="lm")
+    d.polygon([(tb[0] - k(14), ly), (tb[0] - k(4), tb[1] - k(5)), (tb[2] + k(8), tb[1] - k(5)),
+               (tb[2] + k(8), tb[3] + k(5)), (tb[0] - k(4), tb[3] + k(5))], fill=lcol + (255,))
+    d.text((k(RF) + k(12), ly), tag, font=ft, fill=(4, 9, 22, 255), anchor="lm")
 
-    # হেডার
-    suffix = _chart_clean_title(title_suffix)
-    d.text((int(W * 0.04), int(H * 0.075)), "SWIFT AI", font=_chart_font(22, True), fill=GOLD + (255,), anchor="lm")
-    d.text((int(W * 0.04), int(H * 0.132)), f"{pair_label}  |  M1  |  {fmt_tz(tz_minutes)}",
-           font=_chart_font(14), fill=(184, 196, 222, 255), anchor="lm")
-    f_suf = _chart_font(16, True)
-    sb = d.textbbox((int(W * 0.96), int(H * 0.085)), suffix, font=f_suf, anchor="rm")
-    d.rounded_rectangle([sb[0] - 12, sb[1] - 8, sb[2] + 12, sb[3] + 8], radius=10, fill=(20, 32, 63, 255), outline=GOLD + (255,), width=1)
-    d.text((int(W * 0.96), int(H * 0.085)), suffix, font=f_suf, fill=(255, 255, 255, 255), anchor="rm")
+    # ---------- ঘোস্ট ক্যান্ডেল + রাডার (শুধু সিগন্যাল চার্টে) ----------
+    if not is_loss and (is_up or is_down) and not hl:
+        gx = (R_ + (RF - R_) * 0.52) * S
+        body_h = k(78)
+        if is_up:
+            b_bot, b_top = ly, ly - body_h
+            w_top, w_bot = b_top - k(26), b_bot + k(14)
+        else:
+            b_top, b_bot = ly, ly + body_h
+            w_top, w_bot = b_top - k(14), b_bot + k(26)
+        b_top = max(k(T) + k(34), b_top); b_bot = min(k(B) - k(10), b_bot)
+        gcy = (b_top + b_bot) / 2
+        hw = k(17)
+        # রাডার রিং
+        rg = layer(); rgd = ImageDraw.Draw(rg)
+        for i, (rad, al) in enumerate(((k(34), 150), (k(58), 95), (k(84), 55), (k(112), 28))):
+            rgd.ellipse([gx - rad, gcy - rad, gx + rad, gcy + rad], outline=ACC + (al,), width=k(1.6))
+        rgd.line([(gx - k(120), gcy), (gx + k(120), gcy)], fill=ACC + (35,), width=k(1))
+        rgd.line([(gx, gcy - k(120)), (gx, gcy + k(120))], fill=ACC + (35,), width=k(1))
+        # ঘোস্ট বডি (গ্লো)
+        rgd.rounded_rectangle([gx - hw, b_top, gx + hw, b_bot], radius=k(5), fill=ACC + (170,))
+        rg2 = rg.filter(ImageFilter.GaussianBlur(k(9)))
+        img = merge(img, rg2); del rg2
+        img = merge(img, rg); del rg
+        gl2 = layer(); g2 = ImageDraw.Draw(gl2)
+        g2.rounded_rectangle([gx - hw, b_top, gx + hw, b_bot], radius=k(5), fill=ACC + (45,))
+        g2.line([(gx, w_top), (gx, b_top)], fill=ACC + (255,), width=k(2))
+        g2.line([(gx, b_bot), (gx, w_bot)], fill=ACC + (255,), width=k(2))
+        # ড্যাশড আউটলাইন
+        x0_, x1_ = gx - hw, gx + hw
+        for p0, p1 in (((x0_, b_top), (x1_, b_top)), ((x1_, b_top), (x1_, b_bot)),
+                       ((x1_, b_bot), (x0_, b_bot)), ((x0_, b_bot), (x0_, b_top))):
+            dashed(g2, p0, p1, k(6), k(4), ACC + (255,), k(2.2))
+        # শেষ ক্লোজ থেকে ঘোস্টে সংযোগ-রেখা
+        dashed(g2, (lx0 + k(16), ly), (x0_, ly), k(5), k(5), ACC + (255,), k(1.8))
+        img = merge(img, gl2); del gl2
+        d = ImageDraw.Draw(img)
+        # দিক-অ্যারো ঘোস্টের ভেতরে
+        t_ = k(9)
+        if is_up:
+            d.polygon([(gx - t_, gcy + t_ * 0.6), (gx + t_, gcy + t_ * 0.6), (gx, gcy - t_)], fill=ACC + (255,))
+        else:
+            d.polygon([(gx - t_, gcy - t_ * 0.6), (gx + t_, gcy - t_ * 0.6), (gx, gcy + t_)], fill=ACC + (255,))
+        # লেবেল চিপ
+        lab = f"ENTRY {entry_time}" if entry_time else "NEXT CANDLE"
+        fl = _chart_font(k(11), True)
+        cy_ = (w_top - k(20)) if is_up else (w_bot + k(20))
+        cy_ = min(max(cy_, k(T) + k(8)), k(B) - k(6))
+        lb = d.textbbox((gx, cy_), lab, font=fl, anchor="mm")
+        d.polygon([(lb[0] - k(14), cy_), (lb[0] - k(6), lb[1] - k(6)), (lb[2] + k(6), lb[1] - k(6)),
+                   (lb[2] + k(14), cy_), (lb[2] + k(6), lb[3] + k(6)), (lb[0] - k(6), lb[3] + k(6))],
+                  fill=(6, 12, 30, 245), outline=ACC + (255,), width=k(1.4))
+        d.text((gx, cy_), lab, font=fl, fill=ACC + (255,), anchor="mm")
 
-    # ফুটার
-    d.text((int(W * 0.96), int(H * 0.955)), CHART_WATERMARK, font=_chart_font(13, True), fill=GOLD + (220,), anchor="rm")
-    d.text((int(W * 0.04), int(H * 0.955)), "swift ai  |  live api chart", font=_chart_font(11), fill=(107, 122, 153, 255), anchor="lm")
+    # ---------- HUD ফ্রেম (কর্নার ব্র্যাকেট) ----------
+    hb = layer(); hbd = ImageDraw.Draw(hb)
+    mx, my_, ln = k(18), k(18), k(44)
+    for (cx_, cy_, sx_, sy_) in ((mx, my_, 1, 1), (W * S - mx, my_, -1, 1), (mx, H * S - my_, 1, -1), (W * S - mx, H * S - my_, -1, -1)):
+        hbd.line([(cx_, cy_), (cx_ + sx_ * ln, cy_)], fill=CYAN + (255,), width=k(3))
+        hbd.line([(cx_, cy_), (cx_, cy_ + sy_ * ln)], fill=CYAN + (255,), width=k(3))
+        hbd.line([(cx_ + sx_ * k(10), cy_ + sy_ * k(10)), (cx_ + sx_ * k(26), cy_ + sy_ * k(10))], fill=ACC + (255,), width=k(2))
+    hbd.rectangle([mx, my_, W * S - mx, H * S - my_], outline=(255, 255, 255, 14), width=k(1))
+    img = merge(img, hb); del hb
+    d = ImageDraw.Draw(img)
 
+    # ---------- হেডার ----------
+    lgx, lgy, lgr = k(64), k(66), k(26)
+    lgl = layer(); ImageDraw.Draw(lgl).polygon(hexagon(lgx, lgy, lgr), fill=CYAN + (255,))
+    lgl = lgl.filter(ImageFilter.GaussianBlur(k(10)))
+    img = merge(img, lgl); del lgl
+    d = ImageDraw.Draw(img)
+    d.polygon(hexagon(lgx, lgy, lgr), fill=(6, 18, 40, 255), outline=CYAN + (255,), width=k(2.4))
+    d.text((lgx, lgy), "S", font=_chart_font(k(24), True), fill=CYAN + (255,), anchor="mm")
+    d.text((lgx + lgr + k(14), lgy - k(9)), "SWIFT AI", font=_chart_font(k(22), True), fill=(255, 255, 255, 255), anchor="lm")
+    d.text((lgx + lgr + k(14), lgy + k(14)), "// SIGNAL TERMINAL", font=_chart_font(k(11)), fill=CYAN + (255,), anchor="lm")
+    d.text((k(40), k(128)), pair_label, font=_chart_font(k(30), True), fill=(255, 255, 255, 255), anchor="lm")
+    dtl = candle_local_datetime(plot_candles[-1].get("time"), tz_minutes)
+    meta = f"M1  |  {fmt_tz(tz_minutes)}" + (f"  |  {dtl.strftime('%d %b %Y')}" if dtl else "")
+    d.text((k(40), k(158)), meta, font=_chart_font(k(13)), fill=MUTED + (255,), anchor="lm")
+    lx = k(W * 0.45); lyy = k(128)
+    for lab, col in (("EMA 7", AMBER), ("EMA 21", VIOLET)):
+        d.line([(lx, lyy), (lx + k(20), lyy)], fill=col + (255,), width=k(3))
+        d.ellipse([lx + k(20) - k(3), lyy - k(3), lx + k(20) + k(3), lyy + k(3)], fill=col + (255,))
+        d.text((lx + k(30), lyy), lab, font=_chart_font(k(12)), fill=TXT + (255,), anchor="lm")
+        lx += k(92)
+
+    # সিগন্যাল ব্যাজ (চ্যামফার্ড HUD আকৃতি)
+    bw, bh, cut = k(272), k(74), k(18)
+    bx0, by0 = k(W - 46) - bw, k(36)
+    def badge_poly(x0, y0, w, h, c):
+        return [(x0 + c, y0), (x0 + w, y0), (x0 + w, y0 + h - c), (x0 + w - c, y0 + h), (x0, y0 + h), (x0, y0 + c)]
+    bgl = layer(); ImageDraw.Draw(bgl).polygon(badge_poly(bx0, by0, bw, bh, cut), fill=ACC + (200,))
+    bgl = bgl.filter(ImageFilter.GaussianBlur(k(12)))
+    img = merge(img, bgl); del bgl
+    d = ImageDraw.Draw(img)
+    d.polygon(badge_poly(bx0, by0, bw, bh, cut), fill=(5, 10, 26, 255), outline=ACC + (255,), width=k(2.4))
+    for i in range(3):                      # >>> চেভরন
+        cx_ = bx0 + k(26) + i * k(11)
+        d.polygon([(cx_, by0 + bh / 2 - k(9)), (cx_ + k(8), by0 + bh / 2), (cx_, by0 + bh / 2 + k(9))],
+                  fill=ACC + (90 + 80 * i,))
+    d.text((bx0 + k(70), by0 + k(21)), badge_label, font=_chart_font(k(11), True), fill=MUTED + (255,), anchor="lm")
+    d.text((bx0 + k(70), by0 + k(48)), badge_main, font=_chart_font(k(28), True), fill=ACC + (255,), anchor="lm")
+    if is_up or is_down:
+        cxi, cyi, t = bx0 + bw - k(40), by0 + bh / 2, k(14)
+        d.polygon(([(cxi - t, cyi + t * 0.7), (cxi + t, cyi + t * 0.7), (cxi, cyi - t)] if is_up
+                   else [(cxi - t, cyi - t * 0.7), (cxi + t, cyi - t * 0.7), (cxi, cyi + t)]), fill=ACC + (255,))
+
+    # ---------- ডান HUD প্যানেল: গেজ + ইনফো ----------
+    px0, px1 = k(W * 0.845), k(W - 50)
+    py0, py1 = k(T - 22), k(B + 38)
+    pnl = layer(); pnd = ImageDraw.Draw(pnl)
+    pnd.polygon([(px0 + k(14), py0), (px1, py0), (px1, py1 - k(14)), (px1 - k(14), py1), (px0, py1), (px0, py0 + k(14))],
+                fill=(3, 8, 22, 170), outline=CYAN + (110,), width=k(1.4))
+    img = merge(img, pnl); del pnl
+    d = ImageDraw.Draw(img)
+    pcx = (px0 + px1) / 2
+    d.text((pcx, py0 + k(22)), "MATCH" if conf_val is not None else ("RESULT" if is_loss else "STATUS"), font=_chart_font(k(11), True),
+           fill=MUTED + (255,), anchor="mm")
+    gcy2 = py0 + k(92); gr = k(52)
+    gl3 = layer(); g3 = ImageDraw.Draw(gl3)
+    g3.ellipse([pcx - gr, gcy2 - gr, pcx + gr, gcy2 + gr], outline=(255, 255, 255, 30), width=k(8))
+    if conf_val is not None:
+        g3.arc([pcx - gr, gcy2 - gr, pcx + gr, gcy2 + gr], start=-90, end=-90 + 360 * conf_val / 100, fill=ACC + (255,), width=k(8))
+        gl4 = gl3.filter(ImageFilter.GaussianBlur(k(6)))
+        img = merge(img, gl4); del gl4
+    img = merge(img, gl3); del gl3
+    d = ImageDraw.Draw(img)
+    if conf_val is not None:
+        d.text((pcx, gcy2 - k(2)), f"{conf_val:g}%", font=_chart_font(k(22), True), fill=(255, 255, 255, 255), anchor="mm")
+    else:
+        d.text((pcx, gcy2), "LOSS" if is_loss else "LIVE", font=_chart_font(k(20), True), fill=ACC + (255,), anchor="mm")
+    if is_loss:
+        rows = [("ENTRY", entry_time or "-"), ("DIRECTION", direction or "-"), ("TF", "M1")]
+    else:
+        rows = [("ENTRY", entry_time or "NEXT"), ("EXPIRY", "1 MIN"), ("TF", "M1")]
+    ry0 = gcy2 + gr + k(36)
+    for i, (a_, b_) in enumerate(rows):
+        yy = ry0 + i * k(46)
+        d.line([(px0 + k(16), yy - k(22)), (px1 - k(16), yy - k(22))], fill=(255, 255, 255, 28), width=k(1))
+        d.text((px0 + k(18), yy - k(8)), a_, font=_chart_font(k(10), True), fill=MUTED + (255,), anchor="lm")
+        d.text((px0 + k(18), yy + k(10)), b_, font=_chart_font(k(16), True), fill=TXT + (255,), anchor="lm")
+
+    # ---------- ফুটার: টিকার টেপ ----------
+    ty0, ty1 = k(H - 56), k(H - 30)
+    tp = layer(); tpd = ImageDraw.Draw(tp)
+    tpd.rectangle([k(34), ty0, k(W - 34), ty1], fill=(255, 255, 255, 10))
+    img = merge(img, tp); del tp
+    d = ImageDraw.Draw(img)
+    ft2 = _chart_font(k(11), True)
+    unit = f"SWIFT AI  //  {CHART_WATERMARK}  //  LIVE API  //  "
+    x = k(44)
+    _wbx = k(W - 56) - d.textlength(CHART_WATERMARK, font=_chart_font(k(13), True)) - k(40)
+    while x < _wbx:
+        d.text((x, (ty0 + ty1) / 2), unit, font=ft2, fill=MUTED + (255,), anchor="lm")
+        x += d.textlength(unit, font=ft2)
+    d.rectangle([_wbx - k(4), ty0 + k(1), _wbx + k(30), ty1 - k(1)], fill=(6, 12, 26, 255))
+    # টেপ ঢাকতে ডান ব্যাজ
+    fw = _chart_font(k(13), True)
+    wb = d.textbbox((k(W - 56), (ty0 + ty1) / 2), CHART_WATERMARK, font=fw, anchor="rm")
+    d.rectangle([wb[0] - k(18), ty0 + k(1), k(W - 34), ty1 - k(1)], fill=(24, 18, 8, 255))
+    d.rectangle([wb[0] - k(18), ty0 + k(1), wb[0] - k(14), ty1 - k(1)], fill=AMBER + (255,))
+    d.text((k(W - 56), (ty0 + ty1) / 2), CHART_WATERMARK, font=fw, fill=AMBER + (255,), anchor="rm")
+
+    # ---------- ডাউনস্যাম্পল ----------
+    final = img.convert("RGB").resize(OUT, Image.LANCZOS)
+    final = final.filter(ImageFilter.UnsharpMask(radius=1.1, percent=55, threshold=2))
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="PNG", compress_level=3)
+    final.save(buf, format="PNG", compress_level=3)
     buf.seek(0)
     return buf
 
@@ -2044,7 +2282,9 @@ async def real_live_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if direction is None:
             await _no_signal(context, update.effective_chat.id, wait_msg, pair_name)
             return
-        chart_buf = await asyncio.to_thread(generate_chart_image, candles, pair_name, f"Signal: {direction}")
+        _entry_hhmm = (bd_now() + timedelta(minutes=1)).strftime("%H:%M")
+        chart_buf = await asyncio.to_thread(generate_chart_image, candles, pair_name, f"Signal: {direction}",
+                                            confidence=confidence, entry_time=_entry_hhmm)
         entry_time = (bd_now() + timedelta(minutes=1)).strftime("%H:%M")
         last_close = candles[-1].get("close", "N/A")
 
@@ -2114,7 +2354,9 @@ async def otc_live_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if direction is None:
             await _no_signal(context, update.effective_chat.id, wait_msg, pair_name)
             return
-        chart_buf = await asyncio.to_thread(generate_chart_image, candles, pair_name, f"Signal: {direction}")
+        _entry_hhmm = (bd_now() + timedelta(minutes=1)).strftime("%H:%M")
+        chart_buf = await asyncio.to_thread(generate_chart_image, candles, pair_name, f"Signal: {direction}",
+                                            confidence=confidence, entry_time=_entry_hhmm)
 
         entry_time = (bd_now() + timedelta(minutes=1)).strftime("%H:%M")
         last_close = candles[-1].get("close", "N/A")
@@ -2196,7 +2438,8 @@ async def process_ai_screenshot(update: Update, context: ContextTypes.DEFAULT_TY
             "• Max 3 martingale if needed"
         )
         try:
-            chart_buf = await asyncio.to_thread(generate_chart_image, candles, pair_name, f"Signal: {sig_dir}")
+            chart_buf = await asyncio.to_thread(generate_chart_image, candles, pair_name, f"Signal: {sig_dir}",
+                                                confidence=confidence, entry_time=entry_time)
         except Exception:
             await p_msg.delete()
             await update.message.reply_text(STB_API_ERROR)
