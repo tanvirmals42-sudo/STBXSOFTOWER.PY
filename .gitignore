@@ -1,0 +1,9 @@
+admin.db
+admin.db-wal
+admin.db-shm
+api_key.json
+premium_emojis.json
+removed_emojis.json
+welcome_video_id.json
+__pycache__/
+.env
