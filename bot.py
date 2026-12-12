@@ -54,7 +54,7 @@ _CQ.answer = _safe_cq_answer
 # টোকেন এবং সেটিংস
 # টোকেন ও API key কোডে না রেখে environment variable এ রাখুন:
 #   export BOT_TOKEN='...'   export CHART_API_KEY='...'
-TOKEN = os.getenv("BOT_TOKEN", "8142844054:AAHHuOmLZBUSAvezGmWWak0lU0M_FWm1xZY")
+TOKEN = os.getenv("BOT_TOKEN", "8763468036:AAHUAH4_daagz9fmASS_87T74HDNgd77Ofg")
 STB_API_ERROR = "❌ STB API ERROR"
 CHART_API_KEY = os.getenv("CHART_API_KEY", "API-BBZX-7USF-DQC9-QUQE")
 
