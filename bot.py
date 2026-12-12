@@ -54,7 +54,7 @@ _CQ.answer = _safe_cq_answer
 # টোকেন এবং সেটিংস
 # টোকেন ও API key কোডে না রেখে environment variable এ রাখুন:
 #   export BOT_TOKEN='...'   export CHART_API_KEY='...'
-TOKEN = os.getenv("BOT_TOKEN", "8763468036:AAHUAH4_daagz9fmASS_87T74HDNgd77Ofg")
+TOKEN = os.getenv("BOT_TOKEN", "8142844054:AAHHuOmLZBUSAvezGmWWak0lU0M_FWm1xZY")
 STB_API_ERROR = "❌ STB API ERROR"
 CHART_API_KEY = os.getenv("CHART_API_KEY", "API-BBZX-7USF-DQC9-QUQE")
 
@@ -1515,7 +1515,7 @@ def parse_signal_lines(raw_text: str):
 
 
 # --- KEYBOARDS ---
-def main_menu_keyboard():
+def _orig_main_menu_keyboard():
     # Telegram বাটনে মাত্র ৪টা লুক দেয়: primary(নীল), success(সবুজ), danger(লাল), আর None(ডিফল্ট/ধূসর)।
     # ২০টা আলাদা রং Telegram-এ সম্ভব নয়, তাই কাজ অনুযায়ী এই ৪ লুক ভাগ করে দেওয়া হয়েছে।
     B, G, R, N = "primary", "success", "danger", None
@@ -1547,7 +1547,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def process_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.text == "SWIFT AI":
+    if update.message.text == adm_login_user():
         await update.message.reply_text("✅ Username accepted. Now enter your **Password**:")
         return LOGIN_PASS
     else:
@@ -1579,7 +1579,19 @@ async def send_welcome_video(update: Update, caption: str):
     """Welcome মেসেজে ১৫ সেকেন্ডের ভিডিও পাঠায়। প্রথমবার ফাইল আপলোড হয়, পরে file_id দিয়ে।
     ভিডিও ফাইল না পেলে আগের মতো ফটো পাঠায়।"""
     markup = main_menu_keyboard()
+    caption = adm_banner_caption(caption)
     md = constants.ParseMode.MARKDOWN
+    cm = adm_custom_welcome()
+    if cm:
+        try:
+            if cm[0] == "video":
+                await update.message.reply_video(video=cm[1], caption=caption, reply_markup=markup,
+                                                 parse_mode=md, supports_streaming=True)
+            else:
+                await update.message.reply_photo(photo=cm[1], caption=caption, reply_markup=markup, parse_mode=md)
+            return
+        except Exception as e:
+            logging.warning("অ্যাডমিনের সেট করা Welcome মিডিয়া পাঠানো যায়নি (%s) — ডিফল্ট ব্যবহার হচ্ছে", e)
     if not os.path.exists(WELCOME_VIDEO_FILE):
         logging.warning("welcome.mp4 পাওয়া যায়নি (%s) — ফটো পাঠানো হচ্ছে", WELCOME_VIDEO_FILE)
         await update.message.reply_photo(photo=WELCOME_PHOTO_URL, caption=caption, reply_markup=markup, parse_mode=md)
@@ -1609,7 +1621,7 @@ async def send_welcome_video(update: Update, caption: str):
 
 
 async def process_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.text == "SWIFT_TOP1":
+    if update.message.text == adm_login_pass():
         welcome_text = (
             "👋 **Welcome to SWIFT AI!**\n\n"
             "🔓 **Login Successful!**\n"
@@ -1617,7 +1629,14 @@ async def process_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🔥 **HOT:** 1 Min Strategy\n\n"
             "💼 Select a feature to continue."
         )
-        await send_welcome_video(update, welcome_text)
+        custom = adm_get("welcome_text")
+        try:
+            await send_welcome_video(update, custom or welcome_text)
+        except Exception as e:
+            if not custom:
+                raise
+            logging.warning("কাস্টম Welcome টেক্সট পাঠানো যায়নি (%s) — ডিফল্ট পাঠানো হচ্ছে", e)
+            await send_welcome_video(update, welcome_text)
         return ConversationHandler.END
     else:
         await update.message.reply_text("❌ Wrong Password! Access Denied.")
@@ -1850,6 +1869,7 @@ async def run_checker(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
     stats = {"direct": 0, "mtg": {k: 0 for k in range(1, mtg + 1)},
              "loss": 0, "tie": 0, "pending": 0, "error": 0}
     lines, loss_entries = [], []
+    _adm_rec = []      # অ্যাডমিন স্ট্যাটসের জন্য (পেয়ার, ফলাফল)
 
     for sig in signals:
         label = f"`{sig['entry_time']}` | `{sig['pair']}` | `{sig['direction']}` |"
@@ -1861,6 +1881,8 @@ async def run_checker(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
 
         status, step, attempted = evaluate_signal(
             info["cmap"], info["first_min"], sig["base_min"], sig["direction"], mtg, now_min)
+        if status in ("win", "loss", "tie"):
+            _adm_rec.append((sig["pair"], status))
 
         if status == "win":
             if step == 0:
@@ -1899,6 +1921,10 @@ async def run_checker(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
 
     context.user_data["last_loss_entries"] = loss_entries
     context.user_data.pop("chk", None)
+    try:
+        adm_record_signals(chat_id, cur_broker(context), _adm_rec)
+    except Exception as e:
+        logging.warning("স্ট্যাটস রেকর্ড ব্যর্থ: %s", e)
 
     wins = stats["direct"] + sum(stats["mtg"].values())
     checked = wins + stats["loss"]
@@ -3154,7 +3180,7 @@ async def broker_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raise ApplicationHandlerStop
 
 
-BUILD_TAG = "market-live-photo-v3"
+BUILD_TAG = "market-live-photo-v3+admin"
 
 
 # =====================================================================
@@ -3535,6 +3561,1414 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _orig_handle_buttons(update, context)
 
 
+# =====================================================================
+#  ADMIN PANEL  —  শুধু OWNER_ID ব্যবহার করতে পারবে:  /admin
+#  Users (list/search/per-user features) • Broadcast (schedule + report)
+#  Bot Control • Stats • Activity Log • Backup
+# =====================================================================
+import sqlite3
+import threading
+import csv
+import zipfile
+import tempfile
+import traceback
+from telegram.error import Forbidden, RetryAfter, TelegramError
+from telegram.ext import TypeHandler
+
+ADM_DB_FILE = os.path.join(os.getenv("DATA_DIR") or _BASE_DIR, "admin.db")
+ADM_TZ = timezone(timedelta(hours=6))          # Bangladesh time (UTC+6)
+ADM_PAGE = 8                                   # ইউজার লিস্টে প্রতি পেজে কতজন
+ADM_LOG_PAGE = 15                              # অ্যাক্টিভিটি লগে প্রতি পেজে কতটি
+ADM_DEFAULT_MAINT_MSG = "🛠 The bot is under maintenance. Please try again later."
+ADM_DEFAULT_LOGIN_USER = "SWIFT AI"
+ADM_DEFAULT_LOGIN_PASS = "SWIFT_TOP1"
+
+# মেনুর সব ফিচার (callback নাম → লেবেল)। এগুলোই অন/অফ করা যায়।
+ADM_FEATURES = {
+    "checker": "🔍 CHECKER", "checker2": "⚡ CHECKER 2.0", "ai_signal": "🤖 AI SIGNAL",
+    "future_signal": "📈 REAL FUTURE", "otc_fs": "📊 OTC FUTURE", "emoji": "🎁 PREMIUM EMOJI",
+    "market_live": "📺 MARKET LIVE", "otc_live": "📡 OTC LIVE", "payouts": "💰 LIVE PAYOUTS",
+    "candles": "🎨 CANDLE COLORS", "backtest": "🧪 BACKTEST", "trend": "📉 TREND FILTER",
+    "recent_trend": "🕒 RECENT TREND", "pair_list": "📋 PAIR LIST", "news": "📰 NEWS",
+    "news_filter": "🚫 NEWS FILTER", "swap": "♻️ SWAP C/P", "formatter": "📝 FORMATTER",
+    "time_conv": "⏰ TIME CONVERTER", "text_font": "✍️ TEXT FONT",
+}
+ADM_SEGMENTS = {
+    "all": "👥 All users", "t": "🟢 Active today", "w": "📅 Active last 7 days",
+    "i": "😴 Inactive 30+ days", "ids": "🎯 Selected IDs",
+}
+
+_adm_lock = threading.RLock()
+_adm_db = None
+_adm_cache = {"maint": False, "feat_off": set(), "broker_off": set(), "user_off": {}}
+_adm_seen = {}
+_adm_tasks = set()
+_adm_counter = {"log": 0, "err": 0}
+
+
+# ---------------------------------------------------------------------
+#  ডাটাবেস
+# ---------------------------------------------------------------------
+def adm_db():
+    global _adm_db
+    if _adm_db is None:
+        with _adm_lock:
+            if _adm_db is None:
+                os.makedirs(os.path.dirname(ADM_DB_FILE) or ".", exist_ok=True)
+                con = sqlite3.connect(ADM_DB_FILE, check_same_thread=False)
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute("PRAGMA synchronous=NORMAL")
+                con.executescript("""
+                CREATE TABLE IF NOT EXISTS users(
+                    user_id INTEGER PRIMARY KEY, username TEXT, name TEXT,
+                    first_seen INTEGER, last_seen INTEGER,
+                    blocked INTEGER DEFAULT 0, uses INTEGER DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS ix_users_last ON users(last_seen);
+                CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+                CREATE TABLE IF NOT EXISTS user_off(
+                    user_id INTEGER, feature TEXT, PRIMARY KEY(user_id, feature));
+                CREATE TABLE IF NOT EXISTS usage(
+                    day TEXT, feature TEXT, cnt INTEGER DEFAULT 0, PRIMARY KEY(day, feature));
+                CREATE TABLE IF NOT EXISTS activity(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, user_id INTEGER,
+                    name TEXT, action TEXT);
+                CREATE INDEX IF NOT EXISTS ix_act_user ON activity(user_id);
+                CREATE TABLE IF NOT EXISTS errors(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, user_id INTEGER, msg TEXT);
+                CREATE TABLE IF NOT EXISTS signal_stats(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, user_id INTEGER,
+                    broker TEXT, pair TEXT, result TEXT);
+                CREATE TABLE IF NOT EXISTS broadcasts(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER, run_at INTEGER,
+                    segment TEXT, ids TEXT, from_chat INTEGER, msg_id INTEGER, status TEXT,
+                    total INTEGER DEFAULT 0, ok INTEGER DEFAULT 0,
+                    blocked INTEGER DEFAULT 0, failed INTEGER DEFAULT 0);
+                """)
+                con.commit()
+                _adm_db = con
+                _adm_reload_cache()
+    return _adm_db
+
+
+def adm_rows(sql, args=()):
+    con = adm_db()
+    with _adm_lock:
+        return con.execute(sql, tuple(args)).fetchall()
+
+
+def adm_one(sql, args=()):
+    con = adm_db()
+    with _adm_lock:
+        return con.execute(sql, tuple(args)).fetchone()
+
+
+def adm_run(sql, args=()):
+    """একটি লেখার কমান্ড চালিয়ে commit করে; প্রভাবিত সারি সংখ্যা ফেরত দেয়।"""
+    con = adm_db()
+    with _adm_lock:
+        cur = con.execute(sql, tuple(args))
+        con.commit()
+        return cur.rowcount
+
+
+def adm_insert(sql, args=()):
+    con = adm_db()
+    with _adm_lock:
+        cur = con.execute(sql, tuple(args))
+        con.commit()
+        return cur.lastrowid
+
+
+def adm_tx(items):
+    """একাধিক (sql, args) একসাথে এক commit-এ।"""
+    con = adm_db()
+    with _adm_lock:
+        for sql, args in items:
+            con.execute(sql, tuple(args))
+        con.commit()
+
+
+def adm_get(key, default=None):
+    r = adm_one("SELECT v FROM settings WHERE k=?", (key,))
+    return r[0] if r and r[0] not in (None, "") else default
+
+
+def adm_put(key, value):
+    if value is None:
+        adm_run("DELETE FROM settings WHERE k=?", (key,))
+    else:
+        adm_run("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (key, str(value)))
+    _adm_reload_cache()
+
+
+def _adm_reload_cache():
+    _adm_cache["maint"] = adm_get("maint") == "1"
+    for k, name in (("feat_off", "feat_off"), ("broker_off", "broker_off")):
+        try:
+            _adm_cache[k] = set(json.loads(adm_get(name, "[]")))
+        except Exception:
+            _adm_cache[k] = set()
+    uo = {}
+    for uid, feat in adm_rows("SELECT user_id, feature FROM user_off"):
+        uo.setdefault(uid, set()).add(feat)
+    _adm_cache["user_off"] = uo
+
+
+def adm_login_user():
+    return adm_get("login_user", ADM_DEFAULT_LOGIN_USER)
+
+
+def adm_login_pass():
+    return adm_get("login_pass", ADM_DEFAULT_LOGIN_PASS)
+
+
+def adm_custom_welcome():
+    v = adm_get("welcome_media")
+    if v and ":" in v:
+        kind, fid = v.split(":", 1)
+        if kind in ("video", "photo") and fid:
+            return kind, fid
+    return None
+
+
+# ---------------------------------------------------------------------
+#  মেইন মেনু কাস্টমাইজ (ক্রম ও নাম) + নোটিশ ব্যানার
+# ---------------------------------------------------------------------
+ADM_MENU_PAGE = 6
+# আসল মেনুর ক্রম ও রং (২টি করে এক সারিতে) — কাস্টমাইজ না করলে আগের মেনুই দেখায়
+ADM_MENU_DEFAULT = [
+    ("checker", "CHECKER", "success"), ("checker2", "CHECKER 2.0", "success"),
+    ("ai_signal", "🤖 AI SIGNAL", "primary"), ("future_signal", "📈 REAL FUTURE", "primary"),
+    ("otc_fs", "📊 OTC FUTURE SIGNAL", "primary"), ("emoji", "🎁 PREMIUM EMOJI", "success"),
+    ("market_live", "📺 MARKET LIVE", "danger"), ("otc_live", "📡 OTC LIVE", "danger"),
+    ("payouts", "💰 LIVE PAYOUTS", "success"), ("candles", "🎨 CANDLE COLORS", None),
+    ("backtest", "🧪 BACKTEST", None), ("trend", "📉 TREND FILTER", None),
+    ("recent_trend", "🕒 RECENT TREND", None), ("pair_list", "📋 PAIR LIST", "primary"),
+    ("news", "📰 NEWS", "primary"), ("news_filter", "🚫 NEWS FILTER", "danger"),
+    ("swap", "♻️ SWAP C/P", "success"), ("formatter", "📝 FORMATTER", None),
+    ("time_conv", "⏰ TIME CONVERTER", None), ("text_font", "✍️ TEXT FONT", "success"),
+]
+
+
+def _adm_menu_cfg():
+    try:
+        order = json.loads(adm_get("menu_order", "[]"))
+    except Exception:
+        order = []
+    try:
+        labels = json.loads(adm_get("menu_labels", "{}"))
+    except Exception:
+        labels = {}
+    return (order if isinstance(order, list) else []), (labels if isinstance(labels, dict) else {})
+
+
+def adm_menu_items():
+    """[(key, label, style)] — বর্তমান ক্রম ও নাম অনুযায়ী।"""
+    base = {k: (l, st) for k, l, st in ADM_MENU_DEFAULT}
+    order, labels = _adm_menu_cfg()
+    keys = []
+    for k in order:
+        if k in base and k not in keys:
+            keys.append(k)
+    keys += [k for k, _l, _s in ADM_MENU_DEFAULT if k not in keys]
+    return [(k, (labels.get(k) or base[k][0]), base[k][1]) for k in keys]
+
+
+def main_menu_keyboard():
+    order, labels = _adm_menu_cfg()
+    if not order and not labels:
+        return _orig_main_menu_keyboard()           # কাস্টমাইজ না করলে হুবহু আগের মেনু
+    return InlineKeyboardMarkup(_adm_rows_of([btn(l, k, st) for k, l, st in adm_menu_items()], 2))
+
+
+def adm_menu_move(key, delta):
+    keys = [k for k, _l, _s in adm_menu_items()]
+    i = keys.index(key)
+    j = i + delta
+    if 0 <= j < len(keys):
+        keys[i], keys[j] = keys[j], keys[i]
+    adm_put("menu_order", json.dumps(keys))
+    return keys.index(key)
+
+
+def adm_clean_banner(t: str) -> str:
+    """Markdown ভাঙতে পারে এমন চিহ্ন সরিয়ে নিরাপদ টেক্সট বানায়।"""
+    t = (t or "").replace("*", "").replace("`", "'").replace("_", " ").replace("[", "(").replace("]", ")")
+    t = re.sub(r"[ \t]+", " ", t)
+    return t.strip()[:400]
+
+
+def adm_banner_caption(caption: str) -> str:
+    """Welcome ক্যাপশনের একদম উপরে নোটিশ ব্যানার (চালু থাকলে)। ক্যাপশন সীমা ১০২৪।"""
+    if adm_get("banner_on") != "1":
+        return caption
+    b = adm_get("banner_text")
+    if not b:
+        return caption
+    room = 1000 - len(caption) - len("📣 \n\n")
+    if room < 20:
+        return caption
+    if len(b) > room:
+        b = b[:room - 1] + "…"
+    return f"📣 {b}\n\n{caption}"
+
+
+# ---------------------------------------------------------------------
+#  সময় ও সাহায্যকারী
+# ---------------------------------------------------------------------
+def adm_now() -> int:
+    return int(time.time())
+
+
+def adm_fmt(ts) -> str:
+    return datetime.fromtimestamp(ts, ADM_TZ).strftime("%d.%m %H:%M") if ts else "—"
+
+
+def adm_today_start() -> int:
+    n = datetime.now(ADM_TZ)
+    return int(n.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+
+def adm_day_key() -> str:
+    return datetime.now(ADM_TZ).strftime("%Y-%m-%d")
+
+
+def adm_parse_time(text: str):
+    """'21:30' (আজ/পরের বার) অথবা '2026-12-15 21:30' (BD সময়)। ভুল/অতীত হলে None।"""
+    t = bn_to_en(text or "").strip()
+    now = datetime.now(ADM_TZ)
+    try:
+        m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})", t)
+        if m:
+            y, mo, d, h, mi = (int(x) for x in m.groups())
+            dt = datetime(y, mo, d, h, mi, tzinfo=ADM_TZ)
+        else:
+            m = re.fullmatch(r"(\d{1,2}):(\d{2})", t)
+            if not m:
+                return None
+            h, mi = int(m.group(1)), int(m.group(2))
+            dt = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+            if dt <= now:
+                dt += timedelta(days=1)
+    except ValueError:
+        return None
+    return dt if dt > now else None
+
+
+def adm_user_label(r) -> str:
+    uid, uname, name, blocked = r[0], r[1], r[2], r[4]
+    base = (name or "").strip() or "User"
+    tag = f"@{uname}" if uname else str(uid)
+    return f"{'🚫 ' if blocked else ''}{base} · {tag}"[:48]
+
+
+def _adm_rows_of(buttons, n=2):
+    return [buttons[i:i + n] for i in range(0, len(buttons), n)]
+
+
+def adm_counts():
+    t0 = adm_today_start()
+    now = adm_now()
+
+    def c(extra="", args=()):
+        return adm_one(f"SELECT COUNT(*) FROM users WHERE user_id!=? {extra}", (OWNER_ID,) + tuple(args))[0]
+
+    return {
+        "total": c(), "today": c("AND last_seen>=?", (t0,)),
+        "w7": c("AND last_seen>=?", (now - 7 * 86400,)), "blocked": c("AND blocked=1"),
+    }
+
+
+def adm_segment_ids(seg, ids=None):
+    if seg == "ids":
+        return [int(i) for i in (ids or [])]
+    now = adm_now()
+    base = "SELECT user_id FROM users WHERE blocked=0 AND user_id!=?"
+    if seg == "t":
+        rows = adm_rows(base + " AND last_seen>=?", (OWNER_ID, adm_today_start()))
+    elif seg == "w":
+        rows = adm_rows(base + " AND last_seen>=?", (OWNER_ID, now - 7 * 86400))
+    elif seg == "i":
+        rows = adm_rows(base + " AND last_seen<?", (OWNER_ID, now - 30 * 86400))
+    else:
+        rows = adm_rows(base, (OWNER_ID,))
+    return [r[0] for r in rows]
+
+
+# ---------------------------------------------------------------------
+#  ট্র্যাকিং: ইউজার, ব্যবহার, লগ, এরর, সিগন্যাল রেজাল্ট
+# ---------------------------------------------------------------------
+def adm_touch_user(user):
+    now = adm_now()
+    if now - _adm_seen.get(user.id, 0) < 15:
+        return
+    _adm_seen[user.id] = now
+    adm_run(
+        "INSERT INTO users(user_id,username,name,first_seen,last_seen) VALUES(?,?,?,?,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, name=excluded.name, "
+        "last_seen=excluded.last_seen, blocked=0",
+        (user.id, user.username or "", user.full_name or "", now, now))
+
+
+def adm_log(user_id, name, action):
+    adm_run("INSERT INTO activity(ts,user_id,name,action) VALUES(?,?,?,?)",
+            (adm_now(), user_id, (name or "")[:60], (action or "")[:120]))
+    _adm_counter["log"] += 1
+    if _adm_counter["log"] % 200 == 0:
+        adm_run("DELETE FROM activity WHERE id <= (SELECT MAX(id) FROM activity) - 5000")
+
+
+def adm_usage(user, feat):
+    adm_tx([
+        ("INSERT INTO usage(day,feature,cnt) VALUES(?,?,1) "
+         "ON CONFLICT(day,feature) DO UPDATE SET cnt=cnt+1", (adm_day_key(), feat)),
+        ("UPDATE users SET uses=uses+1 WHERE user_id=?", (user.id,)),
+        ("INSERT INTO activity(ts,user_id,name,action) VALUES(?,?,?,?)",
+         (adm_now(), user.id, (user.full_name or "")[:60], "use:" + feat)),
+    ])
+
+
+def adm_record_signals(user_id, broker, rows):
+    """চেকারের win/loss/tie ফলাফল স্ট্যাটসের জন্য জমা রাখে।"""
+    if not rows:
+        return
+    ts = adm_now()
+    adm_tx([("INSERT INTO signal_stats(ts,user_id,broker,pair,result) VALUES(?,?,?,?,?)",
+             (ts, user_id, broker, str(pair).upper(), res)) for pair, res in rows])
+
+
+def adm_log_error(err, update=None):
+    try:
+        tb = "".join(traceback.format_exception(type(err), err, err.__traceback__))[-1500:]
+        uid = None
+        if isinstance(update, Update) and update.effective_user:
+            uid = update.effective_user.id
+        adm_run("INSERT INTO errors(ts,user_id,msg) VALUES(?,?,?)",
+                (adm_now(), uid, f"{type(err).__name__}: {err}\n{tb}"[:1800]))
+        _adm_counter["err"] += 1
+        if _adm_counter["err"] % 100 == 0:
+            adm_run("DELETE FROM errors WHERE id <= (SELECT MAX(id) FROM errors) - 500")
+    except Exception as e:                     # লগ করতে গিয়ে যেন বট না থামে
+        logging.warning("এরর লগ সেভ হয়নি: %s", e)
+
+
+# ---------------------------------------------------------------------
+#  GATE: ট্র্যাকিং + মেইনটেনেন্স + ফিচার/ব্রোকার বন্ধ থাকলে আটকানো
+# ---------------------------------------------------------------------
+def adm_feature_of_callback(data: str):
+    d = feature_of(data or "")
+    if d in ADM_FEATURES:
+        return d
+    if d.startswith("po:"):
+        return "payouts"
+    if d.startswith(("lv:", "lva:", "lvt:")):
+        parts = d.split(":")
+        return "otc_live" if len(parts) > 1 and parts[1] == "o" else "market_live"
+    return None
+
+
+async def adm_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if user is None or user.is_bot:
+        return
+    is_owner = user.id == OWNER_ID
+    msg = update.message
+    q = update.callback_query
+
+    if is_owner:
+        # মালিক কমান্ড দিলে অপেক্ষমাণ অ্যাডমিন-ইনপুট বাতিল
+        if msg and (msg.text or "").startswith("/"):
+            context.user_data.pop("adm_wait", None)
+        return                                  # মালিকের জন্য কোনো বাধা/গণনা নেই
+
+    try:
+        adm_touch_user(user)
+    except Exception as e:
+        logging.warning("ইউজার ট্র্যাকিং ব্যর্থ: %s", e)
+
+    if q is not None:
+        data = q.data or ""
+        if data.startswith("adm:"):
+            await q.answer("⛔ Owner only", show_alert=True)
+            raise ApplicationHandlerStop
+        if _adm_cache["maint"]:
+            await q.answer(adm_get("maint_msg", ADM_DEFAULT_MAINT_MSG), show_alert=True)
+            raise ApplicationHandlerStop
+        feat = adm_feature_of_callback(data)
+        m = re.match(r"^bk:(\w+):", data)
+        broker = m.group(1) if m else (cur_broker(context) if feat in BROKER_FEATURES else None)
+        if feat and feat in _adm_cache["feat_off"]:
+            await q.answer("🚫 This feature is currently disabled by the admin.", show_alert=True)
+            raise ApplicationHandlerStop
+        if feat and feat in _adm_cache["user_off"].get(user.id, ()):
+            await q.answer("🚫 This feature is not available for your account.", show_alert=True)
+            raise ApplicationHandlerStop
+        if broker and broker in _adm_cache["broker_off"]:
+            await q.answer("🚫 This broker is currently unavailable.", show_alert=True)
+            raise ApplicationHandlerStop
+        if feat:
+            try:
+                adm_usage(user, feat)
+            except Exception as e:
+                logging.warning("ব্যবহার গণনা ব্যর্থ: %s", e)
+        return
+
+    if msg is not None:
+        if _adm_cache["maint"]:
+            try:
+                await msg.reply_text(adm_get("maint_msg", ADM_DEFAULT_MAINT_MSG))
+            except Exception:
+                pass
+            raise ApplicationHandlerStop
+        text = msg.text or ""
+        if text.startswith("/"):
+            try:
+                adm_log(user.id, user.full_name, "cmd:" + text.split()[0][:30])
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------
+#  ভিউ (টেক্সট + বাটন) তৈরির ফাংশন
+# ---------------------------------------------------------------------
+_ADM_LINE = "━━━━━━━━━━━━━━━━━━━━"
+
+
+def _kb(rows):
+    return InlineKeyboardMarkup(rows)
+
+
+def adm_view_home():
+    c = adm_counts()
+    text = (
+        f"🛡 ADMIN PANEL\n{_ADM_LINE}\n"
+        f"👥 Users: {c['total']}  |  🟢 Today: {c['today']}\n"
+        f"🛠 Maintenance: {'ON 🔴' if _adm_cache['maint'] else 'OFF 🟢'}\n"
+        f"🕐 BD time: {datetime.now(ADM_TZ).strftime('%d.%m.%Y %H:%M')}"
+    )
+    return text, _kb([
+        [btn("👥 Users", "adm:users:0", "primary"), btn("📢 Broadcast", "adm:bc", "primary")],
+        [btn("⚙️ Bot Control", "adm:ctl", "success"), btn("📊 Stats", "adm:st", "success")],
+        [btn("📜 Activity Log", "adm:log:0", None), btn("💾 Backup", "adm:bk", None)],
+        [btn("✖️ Close", "adm:close", "danger")],
+    ])
+
+
+def adm_view_users(page=0):
+    total = adm_one("SELECT COUNT(*) FROM users WHERE user_id!=?", (OWNER_ID,))[0]
+    pages = max(1, (total + ADM_PAGE - 1) // ADM_PAGE)
+    page = max(0, min(page, pages - 1))
+    rows = adm_rows(
+        "SELECT user_id,username,name,last_seen,blocked FROM users WHERE user_id!=? "
+        "ORDER BY last_seen DESC LIMIT ? OFFSET ?", (OWNER_ID, ADM_PAGE, page * ADM_PAGE))
+    c = adm_counts()
+    text = (f"👥 USERS\n{_ADM_LINE}\nTotal: {c['total']}  |  🟢 Today: {c['today']}  |  "
+            f"📅 7d: {c['w7']}\n🚫 Blocked the bot: {c['blocked']}\nPage {page + 1}/{pages}")
+    kb = [[btn(adm_user_label(r), f"adm:usr:{r[0]}", None)] for r in rows]
+    nav = []
+    if page > 0:
+        nav.append(btn("◀️ Prev", f"adm:users:{page - 1}", None))
+    nav.append(btn(f"{page + 1}/{pages}", "adm:noop", None))
+    if page < pages - 1:
+        nav.append(btn("Next ▶️", f"adm:users:{page + 1}", None))
+    kb.append(nav)
+    kb.append([btn("🔍 Search", "adm:usearch", "primary"), btn("🏠 Panel", "adm:home", None)])
+    return text, _kb(kb)
+
+
+def adm_view_user(uid):
+    r = adm_one("SELECT user_id,username,name,first_seen,last_seen,blocked,uses FROM users "
+                "WHERE user_id=?", (uid,))
+    back = _kb([[btn("⬅️ Users", "adm:users:0", None), btn("🏠 Panel", "adm:home", None)]])
+    if not r:
+        return "❌ User not found.", back
+    off = sorted(_adm_cache["user_off"].get(uid, ()))
+    off_txt = ", ".join(ADM_FEATURES.get(f, f) for f in off) if off else "none"
+    text = (
+        f"👤 USER\n{_ADM_LINE}\n"
+        f"🆔 ID: {r[0]}\n📛 Name: {r[2] or '—'}\n🔗 Username: {('@' + r[1]) if r[1] else '—'}\n"
+        f"🕐 First seen: {adm_fmt(r[3])}\n🕑 Last seen: {adm_fmt(r[4])}\n"
+        f"🧩 Feature uses: {r[6]}\n🚫 Blocked the bot: {'yes' if r[5] else 'no'}\n"
+        f"⛔ Disabled for user: {off_txt}"
+    )
+    return text, _kb([
+        [btn("🧩 Features", f"adm:ufm:{uid}", "primary"), btn("📜 Activity", f"adm:ua:{uid}", None)],
+        [btn("⬅️ Users", "adm:users:0", None), btn("🏠 Panel", "adm:home", None)],
+    ])
+
+
+def adm_view_user_features(uid):
+    off = _adm_cache["user_off"].get(uid, set())
+    buttons = [btn(f"{'🚫' if f in off else '✅'} {label.split(' ', 1)[-1]}", f"adm:uf:{uid}:{f}",
+                   "danger" if f in off else "success") for f, label in ADM_FEATURES.items()]
+    kb = _adm_rows_of(buttons, 2)
+    kb.append([btn("♻️ Enable all", f"adm:ufr:{uid}", "primary"), btn("⬅️ Back", f"adm:usr:{uid}", None)])
+    return (f"🧩 FEATURES for user {uid}\n{_ADM_LINE}\n✅ = allowed   🚫 = disabled for this user\n"
+            "Tap to toggle."), _kb(kb)
+
+
+def adm_view_user_activity(uid):
+    rows = adm_rows("SELECT ts,action FROM activity WHERE user_id=? ORDER BY id DESC LIMIT 15", (uid,))
+    lines = [f"{adm_fmt(ts)} · {act}" for ts, act in rows] or ["No activity yet."]
+    return (f"📜 ACTIVITY of {uid}\n{_ADM_LINE}\n" + "\n".join(lines)), _kb(
+        [[btn("⬅️ Back", f"adm:usr:{uid}", None)]])
+
+
+def adm_view_log(page=0):
+    total = adm_one("SELECT COUNT(*) FROM activity")[0]
+    pages = max(1, (total + ADM_LOG_PAGE - 1) // ADM_LOG_PAGE)
+    page = max(0, min(page, pages - 1))
+    rows = adm_rows("SELECT ts,user_id,name,action FROM activity ORDER BY id DESC LIMIT ? OFFSET ?",
+                    (ADM_LOG_PAGE, page * ADM_LOG_PAGE))
+    lines = [f"{adm_fmt(ts)} · {(name or '—')[:18]} ({uid}) · {act}" for ts, uid, name, act in rows]
+    text = f"📜 ACTIVITY LOG\n{_ADM_LINE}\nPage {page + 1}/{pages}\n\n" + ("\n".join(lines) or "Empty.")
+    nav = []
+    if page > 0:
+        nav.append(btn("◀️ Newer", f"adm:log:{page - 1}", None))
+    if page < pages - 1:
+        nav.append(btn("Older ▶️", f"adm:log:{page + 1}", None))
+    kb = [nav] if nav else []
+    kb.append([btn("🔄 Refresh", f"adm:log:{page}", None), btn("🏠 Panel", "adm:home", None)])
+    return text[:3900], _kb(kb)
+
+
+# ---- Broadcast ----
+def adm_view_bc():
+    buttons = []
+    for key, label in ADM_SEGMENTS.items():
+        n = "" if key == "ids" else f" ({len(adm_segment_ids(key))})"
+        buttons.append(btn(f"{label}{n}", f"adm:bcs:{key}", "primary"))
+    kb = _adm_rows_of(buttons, 1)
+    pending = adm_one("SELECT COUNT(*) FROM broadcasts WHERE status='scheduled'")[0]
+    kb.append([btn(f"📅 Scheduled ({pending})", "adm:bcl", None), btn("🧾 History", "adm:bch", None)])
+    kb.append([btn("🏠 Panel", "adm:home", None)])
+    return f"📢 BROADCAST\n{_ADM_LINE}\nChoose the audience:", _kb(kb)
+
+
+def adm_view_bc_sched():
+    rows = adm_rows("SELECT id,run_at,segment FROM broadcasts WHERE status='scheduled' ORDER BY run_at")
+    lines, kb = [], []
+    for bid, run_at, seg in rows:
+        lines.append(f"#{bid} · {adm_fmt(run_at)} · {ADM_SEGMENTS.get(seg, seg)}")
+        kb.append([btn(f"❌ Cancel #{bid}", f"adm:bcx:{bid}", "danger")])
+    kb.append([btn("⬅️ Back", "adm:bc", None)])
+    return f"📅 SCHEDULED\n{_ADM_LINE}\n" + ("\n".join(lines) or "Nothing scheduled."), _kb(kb)
+
+
+def adm_view_bc_hist():
+    rows = adm_rows("SELECT id,run_at,segment,status,total,ok,blocked,failed FROM broadcasts "
+                    "WHERE status!='scheduled' ORDER BY id DESC LIMIT 10")
+    lines = [f"#{i} · {adm_fmt(run_at)} · {ADM_SEGMENTS.get(seg, seg)} · {st}\n"
+             f"   ✅ {ok}/{total}  🚫 {bl}  ⚠️ {fl}" for i, run_at, seg, st, total, ok, bl, fl in rows]
+    return (f"🧾 BROADCAST HISTORY\n{_ADM_LINE}\n" + ("\n".join(lines) or "No broadcasts yet.")), _kb(
+        [[btn("⬅️ Back", "adm:bc", None)]])
+
+
+# ---- Bot Control ----
+def adm_view_ctl():
+    nf, nb = len(_adm_cache["feat_off"]), len(_adm_cache["broker_off"])
+    text = (
+        f"⚙️ BOT CONTROL\n{_ADM_LINE}\n"
+        f"🛠 Maintenance: {'ON 🔴' if _adm_cache['maint'] else 'OFF 🟢'}\n"
+        f"🧩 Disabled features: {nf}\n🏦 Disabled brokers: {nb}\n"
+        f"🔑 API key: {_mask_key(CHART_API_KEY or '')}\n"
+        f"🔐 Login username: {adm_login_user()}\n"
+        f"💾 Auto backup (daily 00:00): {'ON 🟢' if adm_get('auto_backup', '1') == '1' else 'OFF 🔴'}"
+    )
+    return text, _kb([
+        [btn("🧩 Features", "adm:feat", "primary"), btn("🏦 Brokers", "adm:brk", "primary")],
+        [btn(f"🛠 Maintenance: {'ON → turn OFF' if _adm_cache['maint'] else 'OFF → turn ON'}",
+             "adm:mnt", "danger" if not _adm_cache["maint"] else "success")],
+        [btn("✏️ Maintenance message", "adm:mntmsg", None)],
+        [btn("🔑 API Key", "adm:key", None), btn("📡 API Status", "adm:apis", None)],
+        [btn("🎛 Menu", "adm:menu:0", "primary"), btn("📣 Banner", "adm:ban", "primary")],
+        [btn("👋 Welcome", "adm:wel", None), btn("🔐 Login Code", "adm:login", None)],
+        [btn(f"💾 Auto Backup: {'ON → turn OFF' if adm_get('auto_backup', '1') == '1' else 'OFF → turn ON'}",
+             "adm:abk", "success" if adm_get("auto_backup", "1") == "1" else "danger")],
+        [btn("🏠 Panel", "adm:home", None)],
+    ])
+
+
+def adm_view_features():
+    off = _adm_cache["feat_off"]
+    buttons = [btn(f"{'🚫' if f in off else '✅'} {label.split(' ', 1)[-1]}", f"adm:gf:{f}",
+                   "danger" if f in off else "success") for f, label in ADM_FEATURES.items()]
+    kb = _adm_rows_of(buttons, 2)
+    kb.append([btn("⬅️ Back", "adm:ctl", None)])
+    return f"🧩 FEATURES (all users)\n{_ADM_LINE}\n✅ = on   🚫 = off\nTap to toggle.", _kb(kb)
+
+
+def adm_view_brokers():
+    off = _adm_cache["broker_off"]
+    buttons = [btn(f"{'🚫' if k in off else '✅'} {b['name']}", f"adm:gb:{k}",
+                   "danger" if k in off else "success") for k, b in BROKERS.items()]
+    kb = _adm_rows_of(buttons, 2)
+    kb.append([btn("⬅️ Back", "adm:ctl", None)])
+    return f"🏦 BROKERS\n{_ADM_LINE}\n✅ = on   🚫 = off\nTap to toggle.", _kb(kb)
+
+
+def adm_view_key():
+    return (f"🔑 API KEY\n{_ADM_LINE}\nCurrent: {_mask_key(CHART_API_KEY or '')}"), _kb([
+        [btn("✏️ Change key", "adm:keyset", "primary"), btn("📡 API Status", "adm:apis", None)],
+        [btn("⬅️ Back", "adm:ctl", None)]])
+
+
+def adm_view_welcome():
+    t = adm_get("welcome_text")
+    m = adm_custom_welcome()
+    text = (f"👋 WELCOME MESSAGE\n{_ADM_LINE}\n"
+            f"Text: {'custom' if t else 'default'}\n"
+            f"Media: {m[0] if m else 'default (welcome.mp4 / photo)'}\n")
+    if t:
+        text += f"\n{t[:600]}"
+    return text, _kb([
+        [btn("✏️ Set text", "adm:welt", "primary"), btn("🎬 Set video/photo", "adm:welm", "primary")],
+        [btn("♻️ Reset text", "adm:welrt", None), btn("♻️ Reset media", "adm:welrm", None)],
+        [btn("⬅️ Back", "adm:ctl", None)]])
+
+
+def adm_view_menu(page=0):
+    items = adm_menu_items()
+    pages = max(1, (len(items) + ADM_MENU_PAGE - 1) // ADM_MENU_PAGE)
+    page = max(0, min(page, pages - 1))
+    grid = ["  |  ".join(l for _k, l, _s in items[i:i + 2]) for i in range(0, len(items), 2)]
+    text = (f"🎛 MAIN MENU\n{_ADM_LINE}\nLayout (2 per row, left → right):\n\n" + "\n".join(grid) +
+            "\n\nTap a name to rename it • ⬆️ ⬇️ move it")
+    kb = []
+    for idx in range(page * ADM_MENU_PAGE, min(len(items), (page + 1) * ADM_MENU_PAGE)):
+        k, l, _s = items[idx]
+        kb.append([btn("⬆️", f"adm:mu:{k}", None), btn(f"{idx + 1}. {l}"[:30], f"adm:mr:{k}", "primary"),
+                   btn("⬇️", f"adm:md:{k}", None)])
+    nav = []
+    if page > 0:
+        nav.append(btn("◀️ Prev", f"adm:menu:{page - 1}", None))
+    nav.append(btn(f"{page + 1}/{pages}", "adm:noop", None))
+    if page < pages - 1:
+        nav.append(btn("Next ▶️", f"adm:menu:{page + 1}", None))
+    kb.append(nav)
+    kb.append([btn("♻️ Reset all", "adm:mrs", "danger"), btn("⬅️ Back", "adm:ctl", None)])
+    return text[:3900], _kb(kb)
+
+
+def adm_view_banner():
+    t = adm_get("banner_text")
+    on = adm_get("banner_on") == "1" and bool(t)
+    text = (f"📣 NOTICE BANNER\n{_ADM_LINE}\n"
+            "Shown at the very top of the Welcome message (above the menu) for every user after login.\n\n"
+            f"Status: {'ON 🟢' if on else 'OFF 🔴'}\n")
+    text += f"\nPreview:\n📣 {t}" if t else "\nNo banner text set yet."
+    kb = [[btn("✏️ Set text", "adm:bant", "primary")]]
+    if t:
+        kb.append([btn("🔕 Turn OFF" if on else "🔔 Turn ON", "adm:bantg", "danger" if on else "success"),
+                   btn("🗑 Clear", "adm:banc", "danger")])
+    kb.append([btn("⬅️ Back", "adm:ctl", None)])
+    return text, _kb(kb)
+
+
+def adm_view_login():
+    pw = adm_login_pass()
+    return (f"🔐 LOGIN CODE\n{_ADM_LINE}\nUsername: {adm_login_user()}\n"
+            f"Password: {'•' * min(len(pw), 12)} ({len(pw)} chars)"), _kb([
+        [btn("✏️ Change username & password", "adm:loginset", "primary")],
+        [btn("⬅️ Back", "adm:ctl", None)]])
+
+
+async def adm_api_status_text():
+    async def one(bk):
+        t0 = time.time()
+        try:
+            await asyncio.wait_for(asyncio.to_thread(fetch_candles_from_api, "EURUSD-OTC", "M1", 5, bk), 25)
+            return True, int((time.time() - t0) * 1000), ""
+        except Exception as e:
+            return False, int((time.time() - t0) * 1000), (str(e) or type(e).__name__)[:50]
+
+    async def pairs():
+        t0 = time.time()
+        try:
+            await asyncio.wait_for(asyncio.to_thread(fetch_pairs_api), 25)
+            return True, int((time.time() - t0) * 1000), ""
+        except Exception as e:
+            return False, int((time.time() - t0) * 1000), (str(e) or type(e).__name__)[:50]
+
+    keys = list(BROKERS)
+    res = await asyncio.gather(*[one(k) for k in keys], pairs())
+    lines = []
+    for k, (ok, ms, err) in zip(keys, res[:-1]):
+        b = BROKERS[k]
+        lines.append(f"{b['emoji']} {b['name']}: " + (f"✅ {ms} ms" if ok else f"❌ {err}"))
+    ok, ms, err = res[-1]
+    lines.append("📋 Pairs API: " + (f"✅ {ms} ms" if ok else f"❌ {err}"))
+    return f"📡 API STATUS\n{_ADM_LINE}\n🔑 Key: {_mask_key(CHART_API_KEY or '')}\n\n" + "\n".join(lines)
+
+
+# ---- Stats ----
+def _adm_rate(w, l):
+    return f"{w / (w + l) * 100:.1f}%" if (w + l) else "N/A"
+
+
+def adm_view_stats():
+    c = adm_counts()
+    day = adm_day_key()
+    today_uses = adm_one("SELECT COALESCE(SUM(cnt),0) FROM usage WHERE day=?", (day,))[0]
+    wl = adm_one("SELECT COALESCE(SUM(result='win'),0), COALESCE(SUM(result='loss'),0) FROM signal_stats")
+    e_total = adm_one("SELECT COUNT(*) FROM errors")[0]
+    e_today = adm_one("SELECT COUNT(*) FROM errors WHERE ts>=?", (adm_today_start(),))[0]
+    text = (
+        f"📊 STATS\n{_ADM_LINE}\n"
+        f"👥 Total users: {c['total']}\n🟢 Active today: {c['today']}  |  📅 7 days: {c['w7']}\n"
+        f"🚫 Blocked the bot: {c['blocked']}\n"
+        f"🧩 Feature uses today: {today_uses}\n"
+        f"🎯 Checked signals: ✅ {wl[0]}  ❌ {wl[1]}  📈 {_adm_rate(wl[0], wl[1])}\n"
+        f"⚠️ Errors: {e_total} total  |  {e_today} today"
+    )
+    return text, _kb([
+        [btn("🏦 By Broker", "adm:stb", "primary"), btn("🎯 By Pair", "adm:stp", "primary")],
+        [btn("🧩 Feature usage", "adm:stf", None), btn("⚠️ Errors", "adm:ste", "danger")],
+        [btn("🔄 Refresh", "adm:st", None), btn("🏠 Panel", "adm:home", None)],
+    ])
+
+
+def adm_view_stats_broker():
+    rows = adm_rows("SELECT broker, COALESCE(SUM(result='win'),0) w, COALESCE(SUM(result='loss'),0) l, "
+                    "COALESCE(SUM(result='tie'),0) t FROM signal_stats GROUP BY broker "
+                    "ORDER BY w + l DESC")
+    lines = [f"{get_broker(b)['emoji']} {get_broker(b)['name']}: ✅ {w}  ❌ {l}  ➖ {t}  📈 {_adm_rate(w, l)}"
+             for b, w, l, t in rows]
+    return (f"🏦 WIN/LOSS BY BROKER\n{_ADM_LINE}\n" + ("\n".join(lines) or "No checked signals yet.")), _kb(
+        [[btn("⬅️ Back", "adm:st", None)]])
+
+
+def adm_view_stats_pair():
+    rows = adm_rows("SELECT broker, pair, COALESCE(SUM(result='win'),0) w, COALESCE(SUM(result='loss'),0) l "
+                    "FROM signal_stats GROUP BY broker, pair HAVING w + l > 0 ORDER BY w + l DESC LIMIT 20")
+    lines = [f"{get_broker(b)['name']} · {p}: ✅ {w}  ❌ {l}  📈 {_adm_rate(w, l)}" for b, p, w, l in rows]
+    return (f"🎯 WIN/LOSS BY PAIR (top 20)\n{_ADM_LINE}\n" + ("\n".join(lines) or "No checked signals yet.")), _kb(
+        [[btn("⬅️ Back", "adm:st", None)]])
+
+
+def adm_view_stats_feat():
+    rows = adm_rows("SELECT feature, SUM(cnt), SUM(CASE WHEN day=? THEN cnt ELSE 0 END) FROM usage "
+                    "GROUP BY feature ORDER BY 2 DESC", (adm_day_key(),))
+    lines = [f"{ADM_FEATURES.get(f, f)}: today {td} · total {tot}" for f, tot, td in rows]
+    return (f"🧩 FEATURE USAGE\n{_ADM_LINE}\n" + ("\n".join(lines) or "No usage yet.")), _kb(
+        [[btn("⬅️ Back", "adm:st", None)]])
+
+
+def adm_view_errors():
+    total = adm_one("SELECT COUNT(*) FROM errors")[0]
+    today = adm_one("SELECT COUNT(*) FROM errors WHERE ts>=?", (adm_today_start(),))[0]
+    rows = adm_rows("SELECT ts,user_id,msg FROM errors ORDER BY id DESC LIMIT 5")
+    parts = []
+    for ts, uid, m in rows:
+        first = m.split("\n", 1)[0][:160]
+        tail = m.strip().splitlines()[-2:] if "\n" in m else []
+        parts.append(f"{adm_fmt(ts)} · user {uid or '—'}\n{first}\n" + "\n".join(x.strip()[:140] for x in tail))
+    text = f"⚠️ ERRORS\n{_ADM_LINE}\nTotal: {total}  |  Today: {today}\n\n" + ("\n\n".join(parts) or "No errors 🎉")
+    return text[:3900], _kb([[btn("🧹 Clear errors", "adm:stec", "danger"), btn("⬅️ Back", "adm:st", None)]])
+
+
+# ---------------------------------------------------------------------
+#  ব্রডকাস্ট ইঞ্জিন
+# ---------------------------------------------------------------------
+def adm_new_broadcast(bc, status, run_at):
+    return adm_insert(
+        "INSERT INTO broadcasts(created,run_at,segment,ids,from_chat,msg_id,status) VALUES(?,?,?,?,?,?,?)",
+        (adm_now(), run_at, bc["seg"], json.dumps(bc.get("ids") or []), bc["from"], bc["mid"], status))
+
+
+def _adm_retry_seconds(e) -> float:
+    ra = getattr(e, "retry_after", 1)
+    return float(ra.total_seconds() if hasattr(ra, "total_seconds") else ra)
+
+
+async def adm_run_broadcast(bot, bid):
+    row = adm_one("SELECT segment,ids,from_chat,msg_id FROM broadcasts WHERE id=?", (bid,))
+    if not row:
+        return
+    seg, ids_json, from_chat, mid = row
+    ids = adm_segment_ids(seg, json.loads(ids_json or "[]"))
+    adm_run("UPDATE broadcasts SET total=? WHERE id=?", (len(ids), bid))
+    ok = blocked = failed = 0
+    t0 = time.time()
+    for uid in ids:
+        for _attempt in range(2):
+            try:
+                await bot.copy_message(chat_id=uid, from_chat_id=from_chat, message_id=mid)
+                ok += 1
+                break
+            except RetryAfter as e:
+                await asyncio.sleep(_adm_retry_seconds(e) + 1)
+                continue
+            except Forbidden:
+                blocked += 1
+                adm_run("UPDATE users SET blocked=1 WHERE user_id=?", (uid,))
+                break
+            except TelegramError as e:
+                low = str(e).lower()
+                if "chat not found" in low or "deactivated" in low:
+                    blocked += 1
+                    adm_run("UPDATE users SET blocked=1 WHERE user_id=?", (uid,))
+                else:
+                    failed += 1
+                break
+            except Exception:
+                failed += 1
+                break
+        else:
+            failed += 1
+        await asyncio.sleep(0.05)                # ~20 মেসেজ/সেকেন্ড (Telegram সীমার ভেতরে)
+    adm_run("UPDATE broadcasts SET status='done', ok=?, blocked=?, failed=? WHERE id=?",
+            (ok, blocked, failed, bid))
+    try:
+        await bot.send_message(
+            chat_id=OWNER_ID,
+            text=(f"📢 Broadcast #{bid} finished\n{_ADM_LINE}\n"
+                  f"🎯 Audience: {ADM_SEGMENTS.get(seg, seg)} ({len(ids)})\n"
+                  f"✅ Delivered: {ok}\n🚫 Blocked / left: {blocked}\n⚠️ Failed: {failed}\n"
+                  f"⏱ Time: {int(time.time() - t0)}s"))
+    except Exception as e:
+        logging.warning("ব্রডকাস্ট রিপোর্ট পাঠানো যায়নি: %s", e)
+
+
+def _adm_spawn(coro):
+    t = asyncio.create_task(coro)
+    _adm_tasks.add(t)
+    t.add_done_callback(_adm_tasks.discard)
+    return t
+
+
+async def adm_scheduler(app):
+    while True:
+        try:
+            due = adm_rows("SELECT id FROM broadcasts WHERE status='scheduled' AND run_at<=? ORDER BY run_at",
+                           (adm_now(),))
+            for (bid,) in due:
+                if adm_run("UPDATE broadcasts SET status='sending' WHERE id=? AND status='scheduled'", (bid,)):
+                    _adm_spawn(adm_run_broadcast(app.bot, bid))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.exception("ব্রডকাস্ট শিডিউলার এরর")
+        await asyncio.sleep(15)
+
+
+async def adm_send_backup(bot, auto: bool = False):
+    """ব্যাকআপ zip বানিয়ে মালিকের টেলিগ্রামে পাঠায়।"""
+    buf = await asyncio.to_thread(adm_backup_bytes)
+    fn = f"swift_backup_{datetime.now(ADM_TZ).strftime('%Y%m%d_%H%M')}.zip"
+    cap = ("💾 Auto backup (daily 00:00 BD time)" if auto else "💾 Backup") + \
+          ": users, settings, logs, stats, emoji files.\n(API key & bot token are not included.)"
+    await bot.send_document(chat_id=OWNER_ID, document=buf, filename=fn, caption=cap,
+                            read_timeout=120, write_timeout=120, connect_timeout=30)
+
+
+async def adm_auto_backup(app):
+    """প্রতিদিন বাংলাদেশ সময় রাত ১২:০০-তে মালিকের টেলিগ্রামে অটো-ব্যাকআপ পাঠায় (অ্যাডমিন প্যানেল থেকে অন/অফ)।"""
+    while True:
+        try:
+            now = datetime.now(ADM_TZ)
+            nxt = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+            await asyncio.sleep(max(1.0, (nxt - now).total_seconds()))
+            if adm_get("auto_backup", "1") == "1":
+                await adm_send_backup(app.bot, auto=True)
+            await asyncio.sleep(5)          # আগেভাগে জেগে উঠলে একই রাতে দুইবার না পাঠানোর জন্য
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.exception("অটো-ব্যাকআপ এরর")
+            await asyncio.sleep(300)
+
+
+async def _adm_post_init_all(app):
+    adm_db()
+    adm_run("UPDATE broadcasts SET status='interrupted' WHERE status='sending'")
+    _adm_spawn(adm_scheduler(app))
+    _adm_spawn(adm_auto_backup(app))
+    await auto_load_emoji_packs(app)
+
+
+async def adm_post_shutdown(app):
+    for t in list(_adm_tasks):
+        t.cancel()
+
+
+# ---------------------------------------------------------------------
+#  ব্যাকআপ
+# ---------------------------------------------------------------------
+def adm_backup_bytes():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        with tempfile.TemporaryDirectory() as td:
+            dst = os.path.join(td, "admin.db")
+            with _adm_lock:
+                tgt = sqlite3.connect(dst)
+                adm_db().backup(tgt)
+                tgt.close()
+            z.write(dst, "admin.db")
+        sio = io.StringIO()
+        w = csv.writer(sio)
+        w.writerow(["user_id", "username", "name", "first_seen_utc", "last_seen_utc", "blocked", "uses"])
+        for r in adm_rows("SELECT user_id,username,name,first_seen,last_seen,blocked,uses FROM users"):
+            w.writerow([r[0], r[1], r[2],
+                        datetime.fromtimestamp(r[3] or 0, timezone.utc).isoformat() if r[3] else "",
+                        datetime.fromtimestamp(r[4] or 0, timezone.utc).isoformat() if r[4] else "",
+                        r[5], r[6]])
+        z.writestr("users.csv", sio.getvalue())
+        for fn in (PREMIUM_EMOJI_FILE, REMOVED_EMOJI_FILE, WELCOME_VIDEO_ID_FILE):
+            if os.path.exists(fn):
+                z.write(fn, os.path.basename(fn))
+    buf.seek(0)
+    return buf
+
+
+# ---------------------------------------------------------------------
+#  হ্যান্ডলার: /admin, বাটন, টেক্সট-ইনপুট
+# ---------------------------------------------------------------------
+async def adm_show(update, context, text, kb=None):
+    q = update.callback_query
+    chat_id = update.effective_chat.id
+    try:
+        if q:
+            await q.edit_message_text(text, reply_markup=kb)
+        else:
+            await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=kb)
+    except BadRequest as e:
+        if "not modified" in str(e).lower():
+            return
+        await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=kb)
+
+
+async def adm_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("⚠️ Please use /admin in the bot's private chat.")
+        return
+    context.user_data.pop("adm_wait", None)
+    text, kb = adm_view_home()
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+_ADM_CANCEL_KB = lambda back: _kb([[btn("❌ Cancel", back, "danger")]])   # noqa: E731
+
+
+async def adm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not _is_owner(update):
+        await q.answer("⛔ Owner only", show_alert=True)
+        return
+    await q.answer()
+    p = (q.data or "").split(":")
+    a = p[1] if len(p) > 1 else "home"
+    chat_id = update.effective_chat.id
+    ud = context.user_data
+
+    async def show(view):
+        await adm_show(update, context, *view)
+
+    if a == "noop":
+        return
+    ud.pop("adm_wait", None)                      # প্যানেলে ঘুরলে অপেক্ষমাণ ইনপুট বাতিল
+
+    if a == "close":
+        try:
+            await q.message.delete()
+        except Exception:
+            pass
+        return
+    if a == "home":
+        return await show(adm_view_home())
+
+    # ---------- Users ----------
+    if a == "users":
+        return await show(adm_view_users(int(p[2]) if len(p) > 2 else 0))
+    if a == "usearch":
+        ud["adm_wait"] = {"t": "search"}
+        return await show(("🔍 Send a user ID, @username or part of the name.", _ADM_CANCEL_KB("adm:users:0")))
+    if a == "usr":
+        return await show(adm_view_user(int(p[2])))
+    if a == "ufm":
+        return await show(adm_view_user_features(int(p[2])))
+    if a == "uf":
+        uid, feat = int(p[2]), p[3]
+        if feat in ADM_FEATURES:
+            if feat in _adm_cache["user_off"].get(uid, ()):
+                adm_run("DELETE FROM user_off WHERE user_id=? AND feature=?", (uid, feat))
+            else:
+                adm_run("INSERT OR IGNORE INTO user_off(user_id,feature) VALUES(?,?)", (uid, feat))
+            _adm_reload_cache()
+        return await show(adm_view_user_features(uid))
+    if a == "ufr":
+        uid = int(p[2])
+        adm_run("DELETE FROM user_off WHERE user_id=?", (uid,))
+        _adm_reload_cache()
+        return await show(adm_view_user_features(uid))
+    if a == "ua":
+        return await show(adm_view_user_activity(int(p[2])))
+
+    # ---------- Broadcast ----------
+    if a == "bc":
+        ud.pop("bc", None)
+        return await show(adm_view_bc())
+    if a == "bcs":
+        seg = p[2]
+        if seg not in ADM_SEGMENTS:
+            return await show(adm_view_bc())
+        if seg == "ids":
+            ud["adm_wait"] = {"t": "bc_ids"}
+            return await show(("🎯 Send the Telegram user IDs (separated by space, comma or new line).",
+                               _ADM_CANCEL_KB("adm:bc")))
+        ud["bc"] = {"seg": seg, "ids": []}
+        ud["adm_wait"] = {"t": "bc_msg"}
+        n = len(adm_segment_ids(seg))
+        return await show((f"✉️ Audience: {ADM_SEGMENTS[seg]} ({n} users)\n\n"
+                           "Now send the message to broadcast — text, photo or video (caption allowed).\n"
+                           "⚠️ Don't delete that message until the broadcast is finished.",
+                           _ADM_CANCEL_KB("adm:bc")))
+    if a == "bcgo":
+        bc = ud.get("bc")
+        if not bc or "mid" not in bc:
+            return await show(("⌛ Session expired. Start again.", _kb([[btn("📢 Broadcast", "adm:bc", None)]])))
+        bid = adm_new_broadcast(bc, "sending", adm_now())
+        ud.pop("bc", None)
+        _adm_spawn(adm_run_broadcast(context.bot, bid))
+        return await show((f"🚀 Broadcast #{bid} started. A report will arrive when it finishes.",
+                           _kb([[btn("🏠 Panel", "adm:home", None)]])))
+    if a == "bcsch":
+        bc = ud.get("bc")
+        if not bc or "mid" not in bc:
+            return await show(("⌛ Session expired. Start again.", _kb([[btn("📢 Broadcast", "adm:bc", None)]])))
+        ud["adm_wait"] = {"t": "bc_time"}
+        return await show(("⏰ Send the time (Bangladesh time, UTC+6):\n"
+                           "• 21:30  → next 21:30\n• 2026-12-15 21:30  → exact date", _ADM_CANCEL_KB("adm:bc")))
+    if a == "bcl":
+        return await show(adm_view_bc_sched())
+    if a == "bcx":
+        adm_run("UPDATE broadcasts SET status='cancelled' WHERE id=? AND status='scheduled'", (int(p[2]),))
+        return await show(adm_view_bc_sched())
+    if a == "bch":
+        return await show(adm_view_bc_hist())
+
+    # ---------- Bot Control ----------
+    if a == "ctl":
+        return await show(adm_view_ctl())
+    if a == "feat":
+        return await show(adm_view_features())
+    if a == "gf":
+        f = p[2]
+        if f in ADM_FEATURES:
+            s = set(_adm_cache["feat_off"])
+            s.symmetric_difference_update({f})
+            adm_put("feat_off", json.dumps(sorted(s)))
+        return await show(adm_view_features())
+    if a == "brk":
+        return await show(adm_view_brokers())
+    if a == "gb":
+        k = p[2]
+        if k in BROKERS:
+            s = set(_adm_cache["broker_off"])
+            s.symmetric_difference_update({k})
+            adm_put("broker_off", json.dumps(sorted(s)))
+        return await show(adm_view_brokers())
+    if a == "mnt":
+        adm_put("maint", "0" if _adm_cache["maint"] else "1")
+        return await show(adm_view_ctl())
+    if a == "abk":
+        adm_put("auto_backup", "0" if adm_get("auto_backup", "1") == "1" else "1")
+        return await show(adm_view_ctl())
+    if a == "mntmsg":
+        ud["adm_wait"] = {"t": "mnt_msg"}
+        cur = adm_get("maint_msg", ADM_DEFAULT_MAINT_MSG)
+        return await show((f"✏️ Send the new maintenance message.\n\nCurrent:\n{cur}", _ADM_CANCEL_KB("adm:ctl")))
+    if a == "key":
+        return await show(adm_view_key())
+    if a == "keyset":
+        ud["adm_wait"] = {"t": "setkey"}
+        return await show(("🔑 Send the new API key.\n(Your message will be deleted right away.)",
+                           _ADM_CANCEL_KB("adm:key")))
+    if a == "apis":
+        await show(("⏳ Checking all APIs… (up to ~25 seconds)", None))
+        txt = await adm_api_status_text()
+        return await show((txt, _kb([[btn("🔄 Check again", "adm:apis", None), btn("⬅️ Back", "adm:ctl", None)]])))
+    if a == "wel":
+        return await show(adm_view_welcome())
+    if a == "welt":
+        ud["adm_wait"] = {"t": "welcome_text"}
+        return await show(("✏️ Send the new Welcome text (same style as before, e.g. **bold**).",
+                           _ADM_CANCEL_KB("adm:wel")))
+    if a == "welm":
+        ud["adm_wait"] = {"t": "welcome_media"}
+        return await show(("🎬 Send the video or photo to use in the Welcome message.", _ADM_CANCEL_KB("adm:wel")))
+    if a == "welrt":
+        adm_put("welcome_text", None)
+        return await show(adm_view_welcome())
+    if a == "welrm":
+        adm_put("welcome_media", None)
+        return await show(adm_view_welcome())
+    if a == "menu":
+        return await show(adm_view_menu(int(p[2]) if len(p) > 2 else 0))
+    if a in ("mu", "md"):
+        if p[2] in {k for k, _l, _s in ADM_MENU_DEFAULT}:
+            idx = adm_menu_move(p[2], -1 if a == "mu" else 1)
+            return await show(adm_view_menu(idx // ADM_MENU_PAGE))
+        return await show(adm_view_menu(0))
+    if a == "mr":
+        key = p[2]
+        base = {k: l for k, l, _s in ADM_MENU_DEFAULT}
+        if key not in base:
+            return await show(adm_view_menu(0))
+        cur = next(l for k, l, _s in adm_menu_items() if k == key)
+        ud["adm_wait"] = {"t": "menu_label", "k": key}
+        return await show((f"✏️ Rename button\n\nCurrent: {cur}\nDefault: {base[key]}\n\n"
+                           "Send the new name (max 30 chars, emoji allowed).\nSend - to restore the default.",
+                           _ADM_CANCEL_KB("adm:menu:0")))
+    if a == "mrs":
+        adm_put("menu_order", None)
+        adm_put("menu_labels", None)
+        return await show(adm_view_menu(0))
+    if a == "ban":
+        return await show(adm_view_banner())
+    if a == "bant":
+        ud["adm_wait"] = {"t": "banner_text"}
+        return await show(("✏️ Send the banner text (max 400 chars).\n"
+                           "Characters * _ ` [ ] are removed automatically.", _ADM_CANCEL_KB("adm:ban")))
+    if a == "bantg":
+        adm_put("banner_on", "0" if adm_get("banner_on") == "1" else "1")
+        return await show(adm_view_banner())
+    if a == "banc":
+        adm_put("banner_text", None)
+        adm_put("banner_on", None)
+        return await show(adm_view_banner())
+    if a == "login":
+        return await show(adm_view_login())
+    if a == "loginset":
+        ud["adm_wait"] = {"t": "login_user"}
+        return await show(("🔐 Send the new login USERNAME.\n(Your message will be deleted.)",
+                           _ADM_CANCEL_KB("adm:login")))
+
+    # ---------- Stats ----------
+    if a == "st":
+        return await show(adm_view_stats())
+    if a == "stb":
+        return await show(adm_view_stats_broker())
+    if a == "stp":
+        return await show(adm_view_stats_pair())
+    if a == "stf":
+        return await show(adm_view_stats_feat())
+    if a == "ste":
+        return await show(adm_view_errors())
+    if a == "stec":
+        adm_run("DELETE FROM errors")
+        return await show(adm_view_errors())
+
+    # ---------- Log / Backup ----------
+    if a == "log":
+        return await show(adm_view_log(int(p[2]) if len(p) > 2 else 0))
+    if a == "bk":
+        try:
+            buf = await asyncio.to_thread(adm_backup_bytes)
+            fn = f"swift_backup_{datetime.now(ADM_TZ).strftime('%Y%m%d_%H%M')}.zip"
+            await context.bot.send_document(
+                chat_id=chat_id, document=buf, filename=fn,
+                caption="💾 Backup: users, settings, logs, stats, emoji files.\n(API key & bot token are not included.)")
+        except Exception as e:
+            adm_log_error(e, update)
+            await context.bot.send_message(chat_id=chat_id, text=f"❌ Backup failed: {str(e)[:200]}")
+        return
+
+
+async def adm_capture(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """মালিকের পাঠানো টেক্সট/মিডিয়া, যখন প্যানেল কোনো ইনপুট চাইছে।"""
+    global CHART_API_KEY
+    ud = context.user_data
+    w = ud.get("adm_wait")
+    if not w:
+        return
+    msg = update.effective_message
+    if msg is None:
+        return
+    chat_id = update.effective_chat.id
+    t = w.get("t")
+    text = (msg.text or "").strip()
+
+    async def say(txt, kb=None):
+        await context.bot.send_message(chat_id=chat_id, text=txt, reply_markup=kb)
+
+    async def wipe():
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+
+    try:
+        if t == "search":
+            ud.pop("adm_wait", None)
+            s = text.lstrip("@")
+            conds, args = ["username LIKE ?", "name LIKE ?"], [f"%{s}%", f"%{s}%"]
+            if s.isdigit():
+                conds.append("user_id=?")
+                args.append(int(s))
+            rows = adm_rows(
+                "SELECT user_id,username,name,last_seen,blocked FROM users WHERE user_id!=? AND ("
+                + " OR ".join(conds) + ") ORDER BY last_seen DESC LIMIT 10", [OWNER_ID] + args)
+            kb = [[btn(adm_user_label(r), f"adm:usr:{r[0]}", None)] for r in rows]
+            kb.append([btn("🔍 Search again", "adm:usearch", "primary"), btn("⬅️ Users", "adm:users:0", None)])
+            await say(f"🔍 Results for '{text[:40]}': {len(rows)}", _kb(kb))
+
+        elif t == "bc_ids":
+            ids = list(dict.fromkeys(int(x) for x in re.findall(r"\d{5,}", bn_to_en(text))))
+            if not ids:
+                await say("❌ No valid IDs found. Send numeric Telegram IDs.", _ADM_CANCEL_KB("adm:bc"))
+            else:
+                ud["bc"] = {"seg": "ids", "ids": ids}
+                ud["adm_wait"] = {"t": "bc_msg"}
+                await say(f"✅ {len(ids)} ID(s) saved.\n\n✉️ Now send the message to broadcast "
+                          "(text, photo or video).\n⚠️ Don't delete it until the broadcast is finished.",
+                          _ADM_CANCEL_KB("adm:bc"))
+
+        elif t == "bc_msg":
+            bc = ud.get("bc") or {"seg": "all", "ids": []}
+            bc["from"], bc["mid"] = chat_id, msg.message_id
+            ud["bc"] = bc
+            ud.pop("adm_wait", None)
+            n = len(adm_segment_ids(bc["seg"], bc.get("ids")))
+            if n == 0:
+                await say("⚠️ This audience has no users right now.", _kb([[btn("📢 Broadcast", "adm:bc", None)]]))
+            else:
+                await say(f"👆 This message will be sent.\n🎯 Audience: {ADM_SEGMENTS[bc['seg']]} ({n} users)",
+                          _kb([[btn("🚀 Send now", "adm:bcgo", "success"), btn("⏰ Schedule", "adm:bcsch", "primary")],
+                               [btn("❌ Cancel", "adm:bc", "danger")]]))
+
+        elif t == "bc_time":
+            dt = adm_parse_time(text)
+            bc = ud.get("bc")
+            if dt is None:
+                await say("❌ Invalid or past time. Use 21:30 or 2026-12-15 21:30 (Bangladesh time).",
+                          _ADM_CANCEL_KB("adm:bc"))
+            elif not bc or "mid" not in bc:
+                ud.pop("adm_wait", None)
+                await say("⌛ Session expired. Start again.", _kb([[btn("📢 Broadcast", "adm:bc", None)]]))
+            else:
+                bid = adm_new_broadcast(bc, "scheduled", int(dt.timestamp()))
+                ud.pop("bc", None)
+                ud.pop("adm_wait", None)
+                await say(f"⏰ Broadcast #{bid} scheduled for {dt.strftime('%d.%m.%Y %H:%M')} (BD time).\n"
+                          "⚠️ Keep the message in this chat until then.",
+                          _kb([[btn("📅 Scheduled", "adm:bcl", None), btn("🏠 Panel", "adm:home", None)]]))
+
+        elif t == "mnt_msg":
+            ud.pop("adm_wait", None)
+            if text:
+                adm_put("maint_msg", text[:500])
+            await say("✅ Maintenance message updated.", _kb([[btn("⬅️ Back", "adm:ctl", None)]]))
+
+        elif t == "setkey":
+            ud.pop("adm_wait", None)
+            await wipe()
+            key = text.strip()
+            if len(key) < 6 or " " in key:
+                await say("❌ Invalid key.", _kb([[btn("⬅️ Back", "adm:key", None)]]))
+            else:
+                CHART_API_KEY = key
+                note = ""
+                try:
+                    with open(API_KEY_FILE, "w", encoding="utf-8") as f:
+                        json.dump({"key": CHART_API_KEY}, f)
+                except OSError as e:
+                    logging.warning("api_key.json সেভ করা যায়নি: %s", e)
+                    note = "\n⚠️ Could not save to file; set it again after a restart."
+                try:
+                    await asyncio.to_thread(fetch_candles_from_api, "EURUSD-OTC", "M1", 5)
+                    status = "✅ API test successful."
+                except Exception:
+                    status = "❌ API test failed. Check the key."
+                await say(f"🔑 Key updated: {_mask_key(CHART_API_KEY)}\n{status}{note}",
+                          _kb([[btn("📡 API Status", "adm:apis", None), btn("⬅️ Back", "adm:ctl", None)]]))
+
+        elif t == "welcome_text":
+            if not text:
+                await say("❌ Send some text.", _ADM_CANCEL_KB("adm:wel"))
+            else:
+                ud.pop("adm_wait", None)
+                adm_put("welcome_text", text[:900])
+                await say("✅ Welcome text updated.", _kb([[btn("⬅️ Back", "adm:wel", None)]]))
+
+        elif t == "welcome_media":
+            kind, fid = None, None
+            if msg.video:
+                kind, fid = "video", msg.video.file_id
+            elif msg.photo:
+                kind, fid = "photo", msg.photo[-1].file_id
+            if not kind:
+                await say("❌ Send a video or a photo.", _ADM_CANCEL_KB("adm:wel"))
+            else:
+                ud.pop("adm_wait", None)
+                adm_put("welcome_media", f"{kind}:{fid}")
+                await say(f"✅ Welcome {kind} updated.", _kb([[btn("⬅️ Back", "adm:wel", None)]]))
+
+        elif t == "menu_label":
+            key = w.get("k")
+            base = {k: l for k, l, _s in ADM_MENU_DEFAULT}
+            if key not in base:
+                ud.pop("adm_wait", None)
+                await say("⌛ Session expired.", _kb([[btn("🎛 Menu", "adm:menu:0", None)]]))
+            elif not text:
+                await say("❌ Send a name, or - to restore the default.", _ADM_CANCEL_KB("adm:menu:0"))
+            else:
+                _order, labels = _adm_menu_cfg()
+                if text == "-" or text == base[key]:
+                    labels.pop(key, None)
+                else:
+                    labels[key] = text[:30]
+                adm_put("menu_labels", json.dumps(labels, ensure_ascii=False) if labels else None)
+                ud.pop("adm_wait", None)
+                idx = [k for k, _l, _s in adm_menu_items()].index(key)
+                await say("✅ Button name updated.", _kb([[btn("🎛 Menu", f"adm:menu:{idx // ADM_MENU_PAGE}", None)]]))
+
+        elif t == "banner_text":
+            clean = adm_clean_banner(text)
+            if not clean:
+                await say("❌ Send some text.", _ADM_CANCEL_KB("adm:ban"))
+            else:
+                ud.pop("adm_wait", None)
+                adm_put("banner_text", clean)
+                adm_put("banner_on", "1")
+                await say("✅ Banner saved and turned ON.", _kb([[btn("📣 Banner", "adm:ban", None)]]))
+
+        elif t == "login_user":
+            await wipe()
+            if not text:
+                await say("❌ Send a username.", _ADM_CANCEL_KB("adm:login"))
+            else:
+                ud["adm_wait"] = {"t": "login_pass", "u": text}
+                await say("🔑 Now send the new PASSWORD.\n(Your message will be deleted.)",
+                          _ADM_CANCEL_KB("adm:login"))
+
+        elif t == "login_pass":
+            await wipe()
+            if not text:
+                await say("❌ Send a password.", _ADM_CANCEL_KB("adm:login"))
+            else:
+                ud.pop("adm_wait", None)
+                adm_put("login_user", w.get("u"))
+                adm_put("login_pass", text)
+                await say("✅ Login code updated.", _kb([[btn("⬅️ Back", "adm:login", None)]]))
+
+        else:
+            ud.pop("adm_wait", None)
+    except ApplicationHandlerStop:
+        raise
+    except Exception as e:
+        ud.pop("adm_wait", None)
+        adm_log_error(e, update)
+        try:
+            await say("⚠️ Error: " + str(e)[:200])
+        except Exception:
+            pass
+    raise ApplicationHandlerStop
+
+
 def main():
     print(f"✅ BUILD: {BUILD_TAG} (MARKET LIVE এ স্ক্রিনশট চালু)")
     if not TOKEN:
@@ -3542,6 +4976,8 @@ def main():
     if not CHART_API_KEY:
         print("⚠️ CHART_API_KEY সেট করা নেই; API থেকে ডাটা আনা কাজ করবে না।")
     load_api_key()
+    adm_db()
+    print("✅ Admin panel ready — owner এ /admin লিখুন")
     load_removed_emojis()
     load_premium_emojis()
     print(f"Premium ইমোজি লোড হয়েছে: {len(PREMIUM_EMOJI)}টি")
@@ -3551,7 +4987,7 @@ def main():
         token=TOKEN,
         request=HTTPXRequest(connection_pool_size=32, connect_timeout=30, read_timeout=30,
                              write_timeout=30, pool_timeout=30),
-    )).post_init(auto_load_emoji_packs).build()
+    )).post_init(_adm_post_init_all).post_shutdown(adm_post_shutdown).build()
 
     login_h = ConversationHandler(
         entry_points=[CommandHandler('start', start)],
@@ -3623,6 +5059,13 @@ def main():
         allow_reentry=True,
     )
 
+    # --- অ্যাডমিন প্যানেল ---
+    app.add_handler(TypeHandler(Update, adm_gate), group=-2)     # ট্র্যাকিং + মেইনটেনেন্স/ফিচার/ব্রোকার গেট
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.User(OWNER_ID) & ~filters.COMMAND,
+                                   adm_capture), group=-1)        # প্যানেলের টেক্সট/মিডিয়া ইনপুট
+    app.add_handler(CommandHandler('admin', adm_cmd))
+    app.add_handler(CallbackQueryHandler(adm_cb, pattern=r'^adm:'))
+
     app.add_handler(login_h)
     app.add_handler(checker_h)
     app.add_handler(signal_h)
@@ -3656,6 +5099,7 @@ def main():
 
     async def _on_error(update, context):
         logging.error("Unhandled error: %s", context.error, exc_info=context.error)
+        adm_log_error(context.error, update)
     app.add_error_handler(_on_error)
 
     print("SWIFT AI Bot is Running with UTC+06:00 Offset & Full API Signals...")
