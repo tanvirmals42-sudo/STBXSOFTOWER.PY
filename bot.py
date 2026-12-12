@@ -1542,6 +1542,7 @@ def loss_candle_keyboard():
 
 # --- LOGIN LOGIC ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["in_login"] = True          # লগইনের টেক্সট গেটে আটকাবে না
     await update.message.reply_text("🔐 **Authentication Required**\n\nPlease enter your **Username**:")
     return LOGIN_USER
 
@@ -1551,6 +1552,7 @@ async def process_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("✅ Username accepted. Now enter your **Password**:")
         return LOGIN_PASS
     else:
+        context.user_data.pop("in_login", None)
         await update.message.reply_text("❌ Invalid Username! Access Denied.")
         return ConversationHandler.END
 
@@ -1622,6 +1624,11 @@ async def send_welcome_video(update: Update, caption: str):
 
 async def process_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.text == adm_login_pass():
+        context.user_data.pop("in_login", None)
+        try:
+            adm_mark_authed(update.effective_user.id)
+        except Exception as e:
+            logging.warning("লগইন রেকর্ড সেভ হয়নি: %s", e)
         welcome_text = (
             "👋 **Welcome to SWIFT AI!**\n\n"
             "🔓 **Login Successful!**\n"
@@ -1639,6 +1646,7 @@ async def process_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send_welcome_video(update, welcome_text)
         return ConversationHandler.END
     else:
+        context.user_data.pop("in_login", None)
         await update.message.reply_text("❌ Wrong Password! Access Denied.")
         return ConversationHandler.END
 
@@ -3643,6 +3651,8 @@ def adm_db():
                     segment TEXT, ids TEXT, from_chat INTEGER, msg_id INTEGER, status TEXT,
                     total INTEGER DEFAULT 0, ok INTEGER DEFAULT 0,
                     blocked INTEGER DEFAULT 0, failed INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS auth(
+                    user_id INTEGER PRIMARY KEY, epoch INTEGER, ts INTEGER);
                 """)
                 con.commit()
                 _adm_db = con
@@ -3721,6 +3731,32 @@ def adm_login_user():
 
 def adm_login_pass():
     return adm_get("login_pass", ADM_DEFAULT_LOGIN_PASS)
+
+
+# ---- Force Re-login: অ্যাডমিন বাটন চাপলে সবাইকে আবার লগইন করতে হয় ----
+# auth_epoch = 0 হলে কোনো বাধ্যবাধকতা নেই (আগের মতোই)। বাটন চাপলে নতুন epoch বসে;
+# যার সংরক্ষিত epoch বর্তমান epoch-এর সমান নয়, সে লগইন না করা পর্যন্ত কোনো ফিচার ব্যবহার করতে পারে না।
+def adm_auth_epoch() -> int:
+    try:
+        return int(adm_get("auth_epoch", "0"))
+    except (TypeError, ValueError):
+        return 0
+
+
+def adm_is_authed(uid: int) -> bool:
+    ep = adm_auth_epoch()
+    if ep == 0:
+        return True
+    r = adm_one("SELECT epoch FROM auth WHERE user_id=?", (uid,))
+    return bool(r) and r[0] == ep
+
+
+def adm_mark_authed(uid: int):
+    ep = adm_auth_epoch()
+    if ep:
+        adm_run("INSERT INTO auth(user_id,epoch,ts) VALUES(?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET epoch=excluded.epoch, ts=excluded.ts",
+                (uid, ep, int(time.time())))
 
 
 def adm_custom_welcome():
@@ -3995,6 +4031,9 @@ async def adm_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if _adm_cache["maint"]:
             await q.answer(adm_get("maint_msg", ADM_DEFAULT_MAINT_MSG), show_alert=True)
             raise ApplicationHandlerStop
+        if not adm_is_authed(user.id):
+            await q.answer("🔐 Session expired. Please send /start and log in again.", show_alert=True)
+            raise ApplicationHandlerStop
         feat = adm_feature_of_callback(data)
         m = re.match(r"^bk:(\w+):", data)
         broker = m.group(1) if m else (cur_broker(context) if feat in BROKER_FEATURES else None)
@@ -4022,6 +4061,13 @@ async def adm_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
             raise ApplicationHandlerStop
         text = msg.text or ""
+        if (not text.startswith("/") and not context.user_data.get("in_login")
+                and not adm_is_authed(user.id)):
+            try:
+                await msg.reply_text("🔐 Session expired. Please send /start and log in again.")
+            except Exception:
+                pass
+            raise ApplicationHandlerStop
         if text.startswith("/"):
             try:
                 adm_log(user.id, user.full_name, "cmd:" + text.split()[0][:30])
@@ -4174,7 +4220,8 @@ def adm_view_ctl():
         f"🧩 Disabled features: {nf}\n🏦 Disabled brokers: {nb}\n"
         f"🔑 API key: {_mask_key(CHART_API_KEY or '')}\n"
         f"🔐 Login username: {adm_login_user()}\n"
-        f"💾 Auto backup (daily 00:00): {'ON 🟢' if adm_get('auto_backup', '1') == '1' else 'OFF 🔴'}"
+        f"💾 Auto backup (daily 00:00): {'ON 🟢' if adm_get('auto_backup', '1') == '1' else 'OFF 🔴'}\n"
+        f"🔐 Forced re-login: {'ACTIVE 🔴' if adm_auth_epoch() else 'not active'}"
     )
     return text, _kb([
         [btn("🧩 Features", "adm:feat", "primary"), btn("🏦 Brokers", "adm:brk", "primary")],
@@ -4186,8 +4233,37 @@ def adm_view_ctl():
         [btn("👋 Welcome", "adm:wel", None), btn("🔐 Login Code", "adm:login", None)],
         [btn(f"💾 Auto Backup: {'ON → turn OFF' if adm_get('auto_backup', '1') == '1' else 'OFF → turn ON'}",
              "adm:abk", "success" if adm_get("auto_backup", "1") == "1" else "danger")],
+        [btn("🔐 Force Re-login", "adm:rel", "danger")],
         [btn("🏠 Panel", "adm:home", None)],
     ])
+
+
+def adm_view_relogin():
+    ep = adm_auth_epoch()
+    total = adm_counts()["total"]
+    if ep:
+        done = adm_one("SELECT COUNT(*) FROM auth WHERE epoch=? AND user_id!=?", (ep, OWNER_ID))[0]
+        ts = adm_get("auth_ts")
+        status = (f"Status: ON 🔴 (forced at {adm_fmt(int(ts)) if ts else '—'} BD)\n"
+                  f"✅ Logged in again: {done} / {total}\n"
+                  f"⏳ Still need to log in: {max(0, total - done)}")
+    else:
+        status = "Status: OFF 🟢 (no forced login right now)"
+    text = (f"🔐 FORCE RE-LOGIN\n{_ADM_LINE}\n"
+            "Every user must log in again with the bot username & password before using any feature.\n\n"
+            f"{status}")
+    kb = [[btn("🔐 Force all users to re-login", "adm:relq", "danger")]]
+    if ep:
+        kb.append([btn("♻️ Turn OFF (let everyone in)", "adm:reloff", "success")])
+    kb.append([btn("⬅️ Back", "adm:ctl", None)])
+    return text, _kb(kb)
+
+
+def adm_view_relogin_confirm():
+    total = adm_counts()["total"]
+    return (f"⚠️ CONFIRM\n{_ADM_LINE}\n{total} users will be logged out and must send /start and enter the "
+            "username & password again before using any feature.\n\nContinue?"), _kb([
+        [btn("✅ Yes, force re-login", "adm:relgo", "danger"), btn("❌ No", "adm:rel", None)]])
 
 
 def adm_view_features():
@@ -4677,6 +4753,18 @@ async def adm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if a == "abk":
         adm_put("auto_backup", "0" if adm_get("auto_backup", "1") == "1" else "1")
         return await show(adm_view_ctl())
+    if a == "rel":
+        return await show(adm_view_relogin())
+    if a == "relq":
+        return await show(adm_view_relogin_confirm())
+    if a == "relgo":
+        adm_put("auth_epoch", str(max(int(time.time()), adm_auth_epoch() + 1)))
+        adm_put("auth_ts", str(int(time.time())))
+        return await show(adm_view_relogin())
+    if a == "reloff":
+        adm_put("auth_epoch", None)
+        adm_put("auth_ts", None)
+        return await show(adm_view_relogin())
     if a == "mntmsg":
         ud["adm_wait"] = {"t": "mnt_msg"}
         cur = adm_get("maint_msg", ADM_DEFAULT_MAINT_MSG)
