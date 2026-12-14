@@ -3203,30 +3203,50 @@ async def swap_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
-# ---------- FORMATTER ----------
+# ---------- FORMATTER (সিগন্যাল টাইম ২ মিনিট পিছানো) ----------
+FORMATTER_BACK_MIN = 2   # কত মিনিট পিছাবে
+# UTC+6:00 জাতীয় টাইম জোন অপরিবর্তিত থাকবে, শুধু সিগন্যাল টাইম বদলাবে
+_FMT_TIME_RE = re.compile(
+    r"(?P<tz>(?:UTC|GMT)\s*[+-]?\s*\d{1,2}(?::?\d{2})?)"
+    r"|(?<![\d:])(?P<h>[01]?\d|2[0-3]):(?P<m>[0-5]\d)(?!\d)",
+    re.IGNORECASE)
+
+
+def shift_signal_times(text: str, minutes: int = FORMATTER_BACK_MIN):
+    """লিস্টের সব টাইম পিছিয়ে দেয়, বাকি লেখা হুবহু রাখে। return (new_text, count)"""
+    count = 0
+
+    def repl(m):
+        nonlocal count
+        if m.group("tz"):
+            return m.group(0)
+        count += 1
+        total = (int(m.group("h")) * 60 + int(m.group("m")) - minutes) % 1440
+        return f"{total // 60:02d}:{total % 60:02d}"
+
+    return _FMT_TIME_RE.sub(repl, bn_to_en(text)), count
+
+
 async def formatter_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.callback_query.answer()
     await context.bot.send_message(
         chat_id=update.effective_chat.id,
-        text=("📝 **FORMATTER**\n\nSend signals in any messy format and I will arrange them neatly (sorted by time):\n"
-              "`M1;EURUSD-OTC;03:20;CALL`\n\nCancel: /cancel"),
+        text=("📝 **FORMATTER**\n\nSend your signal list and I will move every signal time "
+              f"{FORMATTER_BACK_MIN} minutes back.\n"
+              "Example:\n`M1;NZDUSD-OTC;22:25;CALL`\n➡️ `M1;NZDUSD-OTC;22:23;CALL`\n\nCancel: /cancel"),
         parse_mode=MD)
     return TOOL_WAIT_FORMAT
 
 
 async def formatter_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    parsed, skipped = parse_signal_lines(update.message.text or "")
-    if not parsed:
-        await update.message.reply_text("❌ No valid signals found. Please send Entry Time, Pair and CALL/PUT.")
+    shifted, count = shift_signal_times(update.message.text or "")
+    if not count:
+        await update.message.reply_text("❌ No signal time found. Please send the list again.")
         return TOOL_WAIT_FORMAT
-    parsed.sort(key=lambda s: s["entry_time"])
-    block = "\n".join(f"M1;{s['pair']};{s['entry_time']};{s['direction']}" for s in parsed)
-    pretty = "\n".join(
-        f"{'🟢' if s['direction'] == 'CALL' else '🔴'} {s['entry_time']} — {s['pair']} — {s['direction']}" for s in parsed)
-    msg = f"📝 **FORMATTED ({len(parsed)})**\n\n```\n{block}\n```\n{pretty}"
-    if skipped:
-        msg += f"\n\n⚠️ {len(skipped)} lines could not be understood."
-    await update.message.reply_text(msg, parse_mode=MD)
+    # লিস্ট বড় হলে ভাগ করে পাঠানো হবে
+    for chunk in _split_msg(shifted.replace("`", "'"), 3500):
+        await update.message.reply_text(f"```\n{chunk.rstrip()}\n```", parse_mode=MD)
+    await update.message.reply_text(f"✅ {count} signal times moved {FORMATTER_BACK_MIN} minutes back.")
     return ConversationHandler.END
 
 
