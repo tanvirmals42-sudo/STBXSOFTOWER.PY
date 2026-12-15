@@ -56,7 +56,9 @@ _CQ.answer = _safe_cq_answer
 # টোকেন ও API key কোডে না রেখে environment variable এ রাখুন:
 #   export BOT_TOKEN='...'   export CHART_API_KEY='...'
 TOKEN = os.getenv("BOT_TOKEN", "8763468036:AAHUAH4_daagz9fmASS_87T74HDNgd77Ofg")
-STB_API_ERROR = "❌ STB API ERROR"
+STB_API_ERROR = os.getenv("API_ERROR_MSG") or "❌ STB API ERROR"
+IS_CLONE = os.getenv("IS_CLONE") == "1"          # YOUR BOT থেকে চালু হওয়া ইউজারের বট
+BRAND = os.getenv("BRAND_NAME") or "SWIFT AI"
 CHART_API_KEY = os.getenv("CHART_API_KEY", "API-BBZX-7USF-DQC9-QUQE")
 
 # --- ব্রোকার সেটিংস ---
@@ -120,7 +122,7 @@ WELCOME_PHOTO_URL = "https://i.postimg.cc/DZgDCh88/IMG-20260315-220023-111.jpg"
 # লগইনের পর Welcome মেসেজে এই ১৫ সেকেন্ডের ভিডিও যাবে (বট ফাইলের পাশেই welcome.mp4 রাখুন)
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WELCOME_VIDEO_FILE = os.path.join(_BASE_DIR, "welcome.mp4")
-WELCOME_VIDEO_ID_FILE = os.path.join(_BASE_DIR, "welcome_video_id.json")   # একবার আপলোডের পর Telegram file_id এখানে জমা থাকে (পরেরবার দ্রুত যায়)
+WELCOME_VIDEO_ID_FILE = os.path.join(os.getenv("DATA_DIR") or _BASE_DIR, "welcome_video_id.json")   # একবার আপলোডের পর Telegram file_id এখানে জমা থাকে (পরেরবার দ্রুত যায়)
 
 # --- API সেটিংস (প্রয়োজনে এখানে বদলান) ---
 # API-র ক্যান্ডেল time স্ট্রিং UTC+0 হলে 0, UTC+6 হলে 6 দিন।
@@ -355,7 +357,7 @@ def normalize_api_pair(pair_code: str) -> str:
 # আপনার Telegram ID (বটে /myid লিখলে দেখাবে)। শুধু এই ID /setemoji ইত্যাদি কমান্ড চালাতে পারবে।
 OWNER_ID = int(os.getenv("OWNER_ID", "5470323876") or 5470323876)
 
-PREMIUM_EMOJI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "premium_emojis.json")
+PREMIUM_EMOJI_FILE = os.path.join(os.getenv("DATA_DIR") or os.path.dirname(os.path.abspath(__file__)), "premium_emojis.json")
 
 # চাইলে এখানে হাতে লিখেও দিতে পারেন, যেমন: {"🤖": "5368324170671202286"}
 DEFAULT_PREMIUM_EMOJI = {}
@@ -364,7 +366,7 @@ DEFAULT_PREMIUM_EMOJI = {}
 # হাতে সেট করা বা আগে সেভ করা ইমোজি অগ্রাধিকার পায়, প্যাক শুধু বাকিগুলো পূরণ করে।
 AUTO_EMOJI_PACKS = ["QUOTEX_VIP_SIGNAL1_by_TgEmodziBot"]
 
-REMOVED_EMOJI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "removed_emojis.json")
+REMOVED_EMOJI_FILE = os.path.join(os.getenv("DATA_DIR") or os.path.dirname(os.path.abspath(__file__)), "removed_emojis.json")
 PREMIUM_EMOJI = {}      # {সাধারণ ইমোজি: premium custom_emoji_id}
 REMOVED_EMOJI = set()   # মালিক যেগুলো রিমুভ করেছেন — রিস্টার্টে প্যাক থেকে আবার অটো-লোড হবে না
 _EMOJI_RE = None
@@ -1232,7 +1234,7 @@ async def _no_signal(context, chat_id, wait_msg, pair):
 
 
 # --- ক্যান্ডেল ডাটা থেকে চার্ট (স্ক্রিনশট) জেনারেট ---
-CHART_WATERMARK = "STB OWNER"
+CHART_WATERMARK = os.getenv("WATERMARK") or "STB OWNER"
 
 
 def _chart_clean_title(text: str) -> str:
@@ -1578,7 +1580,7 @@ def generate_chart_image(candles: list, pair_label: str, title_suffix: str, high
     d = ImageDraw.Draw(img)
     d.polygon(hexagon(lgx, lgy, lgr), fill=(6, 18, 40, 255), outline=CYAN + (255,), width=k(2.4))
     d.text((lgx, lgy), "S", font=_chart_font(k(24), True), fill=CYAN + (255,), anchor="mm")
-    d.text((lgx + lgr + k(14), lgy - k(9)), "SWIFT AI", font=_chart_font(k(22), True), fill=(255, 255, 255, 255), anchor="lm")
+    d.text((lgx + lgr + k(14), lgy - k(9)), BRAND, font=_chart_font(k(22), True), fill=(255, 255, 255, 255), anchor="lm")
     d.text((lgx + lgr + k(14), lgy + k(14)), "// SIGNAL TERMINAL", font=_chart_font(k(11)), fill=CYAN + (255,), anchor="lm")
     d.text((k(40), k(128)), pair_label, font=_chart_font(k(30), True), fill=(255, 255, 255, 255), anchor="lm")
     dtl = candle_local_datetime(plot_candles[-1].get("time"), tz_minutes)
@@ -1654,7 +1656,7 @@ def generate_chart_image(candles: list, pair_label: str, title_suffix: str, high
     img = merge(img, tp); del tp
     d = ImageDraw.Draw(img)
     ft2 = _chart_font(k(11), True)
-    unit = f"SWIFT AI  //  {CHART_WATERMARK}  //  LIVE API  //  "
+    unit = f"{BRAND}  //  {CHART_WATERMARK}  //  LIVE API  //  "
     x = k(44)
     _wbx = k(W - 56) - d.textlength(CHART_WATERMARK, font=_chart_font(k(13), True)) - k(40)
     while x < _wbx:
@@ -1769,6 +1771,8 @@ def _orig_main_menu_keyboard():
         [btn("♻️ SWAP C/P", "swap", G), btn("📝 FORMATTER", "formatter", N)],
         [btn("⏰ TIME CONVERTER", "time_conv", N), btn("✍️ TEXT FONT", "text_font", G)],
     ]
+    if not IS_CLONE:
+        keyboard.append([btn("🤖 YOUR BOT", "yourbot", G)])
     return InlineKeyboardMarkup(keyboard)
 
 
@@ -1868,9 +1872,9 @@ async def process_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logging.warning("লগইন রেকর্ড সেভ হয়নি: %s", e)
         welcome_text = (
-            "👋 **Welcome to SWIFT AI!**\n\n"
+            f"👋 **Welcome to {BRAND}!**\n\n"
             "🔓 **Login Successful!**\n"
-            "📢 **NEWS:** 🔔 SWIFT Bot is Active\n"
+            f"📢 **NEWS:** 🔔 {BRAND} Bot is Active\n"
             "🔥 **HOT:** 1 Min Strategy\n\n"
             "💼 Select a feature to continue."
         )
@@ -2121,7 +2125,7 @@ async def run_checker(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
         label = f"`{sig['entry_time']}` | `{sig['pair']}` | `{sig['direction']}` |"
         info = data[sig["pair"]]
         if isinstance(info, Exception):
-            lines.append(f"{label} ❌ STB API ERROR")
+            lines.append(f"{label} {STB_API_ERROR}")
             stats["error"] += 1
             continue
 
@@ -2160,10 +2164,10 @@ async def run_checker(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
             lines.append(f"{label} ⏳ Pending")
         elif status == "old":
             stats["error"] += 1
-            lines.append(f"{label} ❌ STB API ERROR")
+            lines.append(f"{label} {STB_API_ERROR}")
         else:  # gap
             stats["error"] += 1
-            lines.append(f"{label} ❌ STB API ERROR")
+            lines.append(f"{label} {STB_API_ERROR}")
 
     context.user_data["last_loss_entries"] = loss_entries
     context.user_data.pop("chk", None)
@@ -2183,7 +2187,7 @@ async def run_checker(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
     if stats["pending"]:
         parts.append(f"⏳ Pending: `{stats['pending']}`")
     if stats["error"]:
-        parts.append(f"❌ STB API ERROR: `{stats['error']}`")
+        parts.append(f"{STB_API_ERROR}: `{stats['error']}`")
 
     header = (
         f"📋 **CHECKER RESULT**\n🏦 **Broker:** `{broker_name(context)}`\n"
@@ -2426,7 +2430,7 @@ async def process_ai_screenshot(update: Update, context: ContextTypes.DEFAULT_TY
         entry_time = (bd_now() + timedelta(minutes=1)).strftime("%H:%M")
 
         output = (
-            f"🚀 **SWIFT AI LIVE SIGNAL (API)**\n🏦 **Broker:** `{broker_name(context)}`\n\n"
+            f"🚀 **{BRAND} LIVE SIGNAL (API)**\n🏦 **Broker:** `{broker_name(context)}`\n\n"
             f"📊 **Pair:** `{pair_name}`\n"
             f"⏰ **Entry:** `{entry_time}`\n"
             "⏱ **Expiry:** `1 Minute`\n"
@@ -2549,7 +2553,7 @@ async def get_days_count(update: Update, context: ContextTypes.DEFAULT_TYPE):
         current_pointer += timedelta(minutes=random.randint(2, 12))
         idx += 1
 
-    output = (f"✅ {header}\n🌈 PREMIUM SIGNALS SWIFT AI\n📅 Date: {start_dt.strftime('%d.%m.%Y')}\n🌐 Timezone: UTC +6:00\n\n") + "\n".join(signals)
+    output = (f"✅ {header}\n🌈 PREMIUM SIGNALS {BRAND}\n📅 Date: {start_dt.strftime('%d.%m.%Y')}\n🌐 Timezone: UTC +6:00\n\n") + "\n".join(signals)
     await p_msg.delete()
     safe_output = output.replace('.', '\\.').replace('-', '\\-').replace('+', '\\+')
     await context.bot.send_message(chat_id=update.effective_chat.id, text=f"```\n{safe_output}\n```", parse_mode=constants.ParseMode.MARKDOWN_V2)
@@ -2570,7 +2574,7 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📊 **TRADING PAIRS REFERENCE**\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "⚠️ Use CHECKER FORMAT for signals\n\n"
-        "❤️ **SWIFT AI**\n"
+        f"❤️ **{BRAND}**\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         "ADAUSD-OTC → Cardano (OTC)\n"
         "APTUSD-OTC → Aptos (OTC)\n"
@@ -2939,7 +2943,7 @@ async def pair_list_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     cat_names = {"currencies": "💱 CURRENCIES", "crypto": "🪙 CRYPTO", "commodities": "🛢 COMMODITIES", "exotics": "🌍 EXOTICS / INDEX"}
     lines = ["📊 **TRADING PAIRS (LIVE API)**", "━━━━━━━━━━━━━━━━━━━━", "⚠️ Use CHECKER FORMAT for signals",
-             "🟢 Open | 🔒 Closed | % = payout", "", "❤️ **SWIFT AI**"]
+             "🟢 Open | 🔒 Closed | % = payout", "", f"❤️ **{BRAND}**"]
     for otc in (True, False):
         lines.append(f"\n**{'🌙 OTC' if otc else '📈 REAL'}**")
         for cat, name in cat_names.items():
@@ -3735,7 +3739,7 @@ async def get_days_count(update: Update, context: ContextTypes.DEFAULT_TYPE):
         i += 1
     header = "REAL MARKET SIGNALS" if mode == "real" else "OTC FUTURE SIGNALS"
     body = "\n".join(lines)
-    text = (f"```\n✅ {header}\n🌈 PREMIUM SIGNALS SWIFT AI\n📅 Date: {start_dt.strftime('%d.%m.%Y')}\n"
+    text = (f"```\n✅ {header}\n🌈 PREMIUM SIGNALS {BRAND}\n📅 Date: {start_dt.strftime('%d.%m.%Y')}\n"
             f"🌐 Timezone: UTC +6:00\n\n{body}\n```")
     if skipped:
         text += "\n⏸ No signal: " + ", ".join(skipped)
@@ -3851,8 +3855,8 @@ ADM_TZ = timezone(timedelta(hours=6))          # Bangladesh time (UTC+6)
 ADM_PAGE = 8                                   # ইউজার লিস্টে প্রতি পেজে কতজন
 ADM_LOG_PAGE = 15                              # অ্যাক্টিভিটি লগে প্রতি পেজে কতটি
 ADM_DEFAULT_MAINT_MSG = "🛠 The bot is under maintenance. Please try again later."
-ADM_DEFAULT_LOGIN_USER = "SWIFT AI"
-ADM_DEFAULT_LOGIN_PASS = "SWIFT_TOP1"
+ADM_DEFAULT_LOGIN_USER = os.getenv("LOGIN_USER") or "SWIFT AI"
+ADM_DEFAULT_LOGIN_PASS = os.getenv("LOGIN_PASS") or "SWIFT_TOP1"
 
 # মেনুর সব ফিচার (callback নাম → লেবেল)। এগুলোই অন/অফ করা যায়।
 ADM_FEATURES = {
@@ -3863,6 +3867,7 @@ ADM_FEATURES = {
     "recent_trend": "🕒 RECENT TREND", "pair_list": "📋 PAIR LIST", "news": "📰 NEWS",
     "news_filter": "🚫 NEWS FILTER", "swap": "♻️ SWAP C/P", "formatter": "📝 FORMATTER",
     "time_conv": "⏰ TIME CONVERTER", "text_font": "✍️ TEXT FONT",
+    "yourbot": "🤖 YOUR BOT",
 }
 ADM_SEGMENTS = {
     "all": "👥 All users", "t": "🟢 Active today", "w": "📅 Active last 7 days",
@@ -4048,6 +4053,8 @@ ADM_MENU_DEFAULT = [
     ("swap", "♻️ SWAP C/P", "success"), ("formatter", "📝 FORMATTER", None),
     ("time_conv", "⏰ TIME CONVERTER", None), ("text_font", "✍️ TEXT FONT", "success"),
 ]
+if not IS_CLONE:
+    ADM_MENU_DEFAULT.append(("yourbot", "🤖 YOUR BOT", "success"))
 
 
 def _adm_menu_cfg():
@@ -4244,7 +4251,7 @@ def adm_log_error(err, update=None):
         if isinstance(update, Update) and update.effective_user:
             uid = update.effective_user.id
         adm_run("INSERT INTO errors(ts,user_id,msg) VALUES(?,?,?)",
-                (adm_now(), uid, f"{type(err).__name__}: {err}\n{tb}"[:1800]))
+                (adm_now(), uid, f"{type(err).__name__}: {err}\n{tb}".replace(CHART_API_KEY or "\0", "***")[:1800]))
         _adm_counter["err"] += 1
         if _adm_counter["err"] % 100 == 0:
             adm_run("DELETE FROM errors WHERE id <= (SELECT MAX(id) FROM errors) - 500")
@@ -4359,7 +4366,8 @@ def adm_view_home():
     return text, _kb([
         [btn("👥 Users", "adm:users:0", "primary"), btn("📢 Broadcast", "adm:bc", "primary")],
         [btn("⚙️ Bot Control", "adm:ctl", "success"), btn("📊 Stats", "adm:st", "success")],
-        [btn("📜 Activity Log", "adm:log:0", None), btn("💾 Backup", "adm:bk", None)],
+        [btn("📜 Activity Log", "adm:log:0", None)] + ([] if IS_CLONE else [btn("💾 Backup", "adm:bk", None)]),
+        *([] if IS_CLONE else [[btn("🤖 User Bots", "adm:yb:l:0", "primary")]]),
         [btn("✖️ Close", "adm:close", "danger")],
     ])
 
@@ -4481,21 +4489,22 @@ def adm_view_ctl():
         f"⚙️ BOT CONTROL\n{_ADM_LINE}\n"
         f"🛠 Maintenance: {'ON 🔴' if _adm_cache['maint'] else 'OFF 🟢'}\n"
         f"🧩 Disabled features: {nf}\n🏦 Disabled brokers: {nb}\n"
-        f"🔑 API key: {_mask_key(CHART_API_KEY or '')}\n"
+        + ("" if IS_CLONE else f"🔑 API key: {_mask_key(CHART_API_KEY or '')}\n") +
+        f""
         f"🔐 Login username: {adm_login_user()}\n"
-        f"💾 Auto backup (daily 00:00): {'ON 🟢' if adm_get('auto_backup', '1') == '1' else 'OFF 🔴'}\n"
-        f"🔐 Forced re-login: {'ACTIVE 🔴' if adm_auth_epoch() else 'not active'}"
+        + ("" if IS_CLONE else f"💾 Auto backup (daily 00:00): {'ON 🟢' if adm_get('auto_backup', '1') == '1' else 'OFF 🔴'}\n") +
+        f""        f"🔐 Forced re-login: {'ACTIVE 🔴' if adm_auth_epoch() else 'not active'}"
     )
     return text, _kb([
         [btn("🧩 Features", "adm:feat", "primary"), btn("🏦 Brokers", "adm:brk", "primary")],
         [btn(f"🛠 Maintenance: {'ON → turn OFF' if _adm_cache['maint'] else 'OFF → turn ON'}",
              "adm:mnt", "danger" if not _adm_cache["maint"] else "success")],
         [btn("✏️ Maintenance message", "adm:mntmsg", None)],
-        [btn("🔑 API Key", "adm:key", None), btn("📡 API Status", "adm:apis", None)],
+        *([] if IS_CLONE else [[btn("🔑 API Key", "adm:key", None), btn("📡 API Status", "adm:apis", None)]]),
         [btn("🎛 Menu", "adm:menu:0", "primary"), btn("📣 Banner", "adm:ban", "primary")],
         [btn("👋 Welcome", "adm:wel", None), btn("🔐 Login Code", "adm:login", None)],
-        [btn(f"💾 Auto Backup: {'ON → turn OFF' if adm_get('auto_backup', '1') == '1' else 'OFF → turn ON'}",
-             "adm:abk", "success" if adm_get("auto_backup", "1") == "1" else "danger")],
+        *([] if IS_CLONE else [[btn(f"💾 Auto Backup: {'ON → turn OFF' if adm_get('auto_backup', '1') == '1' else 'OFF → turn ON'}",
+             "adm:abk", "success" if adm_get("auto_backup", "1") == "1" else "danger")]]),
         [btn("🔐 Force Re-login", "adm:rel", "danger")],
         [btn("🏠 Panel", "adm:home", None)],
     ])
@@ -4823,13 +4832,20 @@ async def _adm_post_init_all(app):
     adm_db()
     adm_run("UPDATE broadcasts SET status='interrupted' WHERE status='sending'")
     _adm_spawn(adm_scheduler(app))
-    _adm_spawn(adm_auto_backup(app))
+    if not IS_CLONE:
+        _adm_spawn(adm_auto_backup(app))
     await auto_load_emoji_packs(app)
+    if not IS_CLONE:
+        yb_start_saved()
+        _adm_spawn(yb_watchdog())
 
 
 async def adm_post_shutdown(app):
     for t in list(_adm_tasks):
         t.cancel()
+    if not IS_CLONE:
+        for uid in list(YB_PROCS):
+            yb_kill(uid)
 
 
 # ---------------------------------------------------------------------
@@ -4900,6 +4916,8 @@ async def adm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     p = (q.data or "").split(":")
     a = p[1] if len(p) > 1 else "home"
+    if IS_CLONE and a in ("key", "keyset", "apis", "bk", "abk"):
+        return
     chat_id = update.effective_chat.id
     ud = context.user_data
 
@@ -4918,6 +4936,34 @@ async def adm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if a == "home":
         return await show(adm_view_home())
+
+    # ---------- User Bots (YOUR BOT) ----------
+    if a == "yb" and not IS_CLONE:
+        op, num = p[2], int(p[3])
+        if op == "l":
+            return await show(adm_view_ybots(num))
+        if num not in yb_all_ids():
+            return await show(adm_view_ybots(0))
+        if op == "off":
+            yb_set_blocked(num, True)
+            cfg = yb_load(num)
+            cfg["running"] = False
+            yb_save(num, cfg)
+            await asyncio.to_thread(yb_kill, num)
+            try:
+                await context.bot.send_message(num, "⛔ আপনার বটটি অ্যাডমিন বন্ধ করে দিয়েছেন।")
+            except TelegramError:
+                pass
+        elif op == "on":
+            yb_set_blocked(num, False)
+            cfg = yb_load(num)
+            if all(cfg.get(k) for k in YB_REQUIRED) and (yb_running(num) or yb_count() < YB_MAX):
+                cfg["running"] = True
+                yb_save(num, cfg)
+                YB_FAILS.pop(num, None)
+                if not yb_running(num):
+                    yb_spawn(num)
+        return await show(adm_view_ybot(num))
 
     # ---------- Users ----------
     if a == "users":
@@ -5320,13 +5366,373 @@ async def adm_capture(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raise ApplicationHandlerStop
 
 
+# =====================================================================
+#  YOUR BOT  —  ইউজার নিজের টোকেন দিয়ে এই বট চালাতে পারবে
+# =====================================================================
+import sys
+import shutil
+import subprocess
+
+YB_DIR = os.path.join(os.getenv("DATA_DIR") or _BASE_DIR, "clones")
+YB_MAX = int(os.getenv("MAX_CLONES", "10"))      # একসাথে সর্বোচ্চ কয়টি বট চলবে
+YB_PROCS = {}                                    # {user_id: Popen}
+YB_FAILS = {}
+YB_KEYS = {}                                     # কোন key দিয়ে চালু হয়েছে
+_YB_TOKEN_RE = re.compile(r"^\d{6,12}:[A-Za-z0-9_-]{30,}$")
+
+# key: (বাটনের নাম, ইনপুটের নির্দেশ)
+YB_FIELDS = {
+    "token": ("🔑 Bot Token", "@BotFather থেকে পাওয়া Bot Token পাঠান।"),
+    "admin": ("👤 Admin ID", "Admin এর Telegram numeric ID পাঠান।"),
+    "brand": ("✏️ Bot Name", "বটের নাম পাঠান (২-২৪ অক্ষর)।"),
+    "mark": ("💧 Watermark", "চার্টের watermark লেখা পাঠান (২-২০ অক্ষর)।"),
+    "user": ("🔐 Username", "আপনার বটের login username পাঠান।"),
+    "pass": ("🔐 Password", "আপনার বটের login password পাঠান (কমপক্ষে ৬ অক্ষর)।"),
+    "err": ("⚠️ Error Message", "API/এরর হলে যে মেসেজ দেখাবে তা পাঠান। ডিফল্টে ফিরতে - পাঠান।"),
+}
+YB_REQUIRED = ("token", "admin", "brand", "user", "pass")
+
+
+def _yb_dir(uid):
+    return os.path.join(YB_DIR, str(int(uid)))
+
+
+def yb_load(uid) -> dict:
+    try:
+        with open(os.path.join(_yb_dir(uid), "config.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def yb_save(uid, cfg):
+    os.makedirs(_yb_dir(uid), exist_ok=True)
+    path = os.path.join(_yb_dir(uid), "config.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False)
+    os.chmod(tmp, 0o600)                          # টোকেন অন্য সিস্টেম ইউজার পড়তে পারবে না
+    os.replace(tmp, path)
+
+
+def yb_all_ids():
+    if not os.path.isdir(YB_DIR):
+        return []
+    return [int(n) for n in os.listdir(YB_DIR) if n.isdigit()]
+
+
+def yb_running(uid) -> bool:
+    p = YB_PROCS.get(uid)
+    return p is not None and p.poll() is None
+
+
+def yb_count() -> int:
+    return sum(1 for u in list(YB_PROCS) if yb_running(u))
+
+
+def yb_blocked() -> set:
+    try:
+        return set(json.loads(adm_get("yb_blocked", "[]")))
+    except Exception:
+        return set()
+
+
+def yb_set_blocked(uid, blocked: bool):
+    ids = yb_blocked()
+    if blocked:
+        ids.add(uid)
+    else:
+        ids.discard(uid)
+    adm_put("yb_blocked", json.dumps(sorted(ids)))
+
+
+def _yb_status(uid, blocked) -> str:
+    return "⛔" if uid in blocked else "🟢" if yb_running(uid) else "🔴"
+
+
+def adm_view_ybots(page=0):
+    blocked = yb_blocked()
+    ids = [u for u in yb_all_ids() if yb_load(u).get("token")]
+    ids.sort(key=lambda u: (not yb_running(u), u))          # চালু বট আগে
+    pages = max(1, (len(ids) + ADM_PAGE - 1) // ADM_PAGE)
+    page = max(0, min(page, pages - 1))
+    text = (f"🤖 USER BOTS\n{_ADM_LINE}\nTotal: {len(ids)}  |  🟢 Running: {yb_count()}/{YB_MAX}\n"
+            f"⛔ Blocked: {len(blocked)}\nPage {page + 1}/{pages}")
+    kb = []
+    for u in ids[page * ADM_PAGE:(page + 1) * ADM_PAGE]:
+        cfg = yb_load(u)
+        who = cfg.get("owner_name") or str(u)
+        kb.append([btn(f"{_yb_status(u, blocked)} @{cfg.get('bot_username') or '?'} • {who}"[:60],
+                       f"adm:yb:v:{u}", None)])
+    nav = []
+    if page > 0:
+        nav.append(btn("◀️ Prev", f"adm:yb:l:{page - 1}", None))
+    if page < pages - 1:
+        nav.append(btn("Next ▶️", f"adm:yb:l:{page + 1}", None))
+    if nav:
+        kb.append(nav)
+    kb.append([btn("🔄 Refresh", f"adm:yb:l:{page}", None), btn("⬅️ Back", "adm:home", None)])
+    return text, _kb(kb)
+
+
+def adm_view_ybot(uid):
+    cfg, blocked = yb_load(uid), yb_blocked()
+    state = "⛔ Blocked" if uid in blocked else "🟢 Running" if yb_running(uid) else "🔴 Stopped"
+    uname = f"@{cfg['owner_username']}" if cfg.get("owner_username") else "—"
+    text = (f"🤖 @{cfg.get('bot_username') or '?'}\n{_ADM_LINE}\n"
+            f"✏️ Bot name: {cfg.get('brand') or '—'}\n"
+            f"🙍 User: {cfg.get('owner_name') or '—'} ({uname})\n"
+            f"🆔 User ID: {uid}\n👤 Bot Admin ID: {cfg.get('admin') or '—'}\n"
+            f"Status: {state}")
+    action = (btn("✅ Allow & Start", f"adm:yb:on:{uid}", "success") if uid in blocked
+              else btn("⛔ Stop & Block", f"adm:yb:off:{uid}", "danger"))
+    return text, _kb([[action], [btn("⬅️ Back", "adm:yb:l:0", None)]])
+
+
+def yb_spawn(uid):
+    if uid in yb_blocked():
+        return
+    cfg = yb_load(uid)
+    env = dict(os.environ)
+    env.update({
+        "IS_CLONE": "1",
+        "BOT_TOKEN": cfg["token"],
+        "OWNER_ID": str(cfg["admin"]),
+        "DATA_DIR": _yb_dir(uid),
+        "BRAND_NAME": cfg["brand"],
+        "WATERMARK": cfg.get("mark") or cfg["brand"],
+        "LOGIN_USER": cfg["user"],
+        "LOGIN_PASS": cfg["pass"],
+        "CHART_API_KEY": CHART_API_KEY,               # সবসময় মূল বটের key
+        "API_ERROR_MSG": cfg.get("err") or "",
+    })
+    with open(os.path.join(_yb_dir(uid), "bot.log"), "w") as log:
+        YB_PROCS[uid] = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__)],
+            env=env, cwd=_BASE_DIR, stdout=log, stderr=subprocess.STDOUT)
+    YB_KEYS[uid] = CHART_API_KEY
+
+
+def yb_kill(uid):
+    p = YB_PROCS.pop(uid, None)
+    if p is None or p.poll() is not None:
+        return
+    p.terminate()
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+
+
+def _yb_view(uid):
+    cfg = yb_load(uid)
+    lines = ["🤖 YOUR BOT", ""]
+    for key, (label, _h) in YB_FIELDS.items():
+        val = cfg.get(key)
+        if val and key == "pass":
+            val = "******"
+        empty = "— (নাম)" if key == "mark" else "❌ STB API ERROR" if key == "err" else "❗ দিন"
+        lines.append(f"{label}: {val or empty}")
+    if cfg.get("bot_username"):
+        lines.append(f"\n🔗 @{cfg['bot_username']}")
+    lines.append(f"\nStatus: {'🟢 Running' if yb_running(uid) else '🔴 Stopped'}")
+    fields = [btn(label, f"yb:set:{key}", "primary") for key, (label, _h) in YB_FIELDS.items()]
+    rows = [fields[i:i + 2] for i in range(0, len(fields), 2)]
+    rows.append([btn("▶️ RUN", "yb:run", "success"), btn("⏹ STOP", "yb:stop", "danger")])
+    rows.append([btn("🗑 DELETE MY BOT", "yb:del", "danger")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def yb_show(context, chat_id, uid, note=""):
+    text, kb = _yb_view(uid)
+    await context.bot.send_message(chat_id, (note + "\n\n" if note else "") + text, reply_markup=kb)
+
+
+async def yb_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid, chat_id = q.from_user.id, q.message.chat_id
+    if q.message.chat.type != "private":
+        await context.bot.send_message(chat_id, "🔒 YOUR BOT শুধু private chat এ ব্যবহার করুন।")
+        return
+    if uid != OWNER_ID and ("yourbot" in _adm_cache["feat_off"]
+                            or "yourbot" in _adm_cache["user_off"].get(uid, ())):
+        await context.bot.send_message(chat_id, "🚫 This feature is disabled by the admin.")
+        return
+    context.user_data.pop("yb_wait", None)
+    act = q.data
+    cfg = yb_load(uid)
+    cfg["owner_name"] = q.from_user.full_name or ""
+    cfg["owner_username"] = q.from_user.username or ""
+
+    if act == "yourbot":
+        cfg.setdefault("admin", uid)
+        yb_save(uid, cfg)
+        await yb_show(context, chat_id, uid)
+
+    elif act.startswith("yb:set:"):
+        key = act.split(":")[2]
+        context.user_data["yb_wait"] = key
+        await context.bot.send_message(chat_id, "✍️ " + YB_FIELDS[key][1])
+
+    elif act == "yb:run":
+        if uid in yb_blocked():
+            await yb_show(context, chat_id, uid, "⛔ অ্যাডমিন আপনার বট বন্ধ রেখেছেন।")
+            return
+        missing = [YB_FIELDS[k][0] for k in YB_REQUIRED if not cfg.get(k)]
+        if missing:
+            await yb_show(context, chat_id, uid, "❌ আগে এগুলো দিন: " + ", ".join(missing))
+            return
+        if not yb_running(uid) and yb_count() >= YB_MAX:
+            await yb_show(context, chat_id, uid, "⚠️ এখন সব slot ভর্তি। পরে চেষ্টা করুন।")
+            return
+        await asyncio.to_thread(yb_kill, uid)     # নতুন সেটিং নিতে রিস্টার্ট
+        YB_FAILS.pop(uid, None)
+        yb_spawn(uid)
+        await asyncio.sleep(5)
+        if yb_running(uid):
+            cfg["running"] = True
+            yb_save(uid, cfg)
+            await yb_show(context, chat_id, uid,
+                          f"✅ বট চালু হয়েছে! @{cfg.get('bot_username', '')} এ গিয়ে /start দিন। Admin panel: /admin")
+        else:
+            await yb_show(context, chat_id, uid, "❌ বট চালু হয়নি। Token ঠিক আছে কিনা দেখে আবার চেষ্টা করুন।")
+
+    elif act == "yb:stop":
+        cfg["running"] = False
+        yb_save(uid, cfg)
+        await asyncio.to_thread(yb_kill, uid)
+        await yb_show(context, chat_id, uid, "⏹ বট বন্ধ করা হয়েছে।")
+
+    elif act == "yb:del":
+        await context.bot.send_message(
+            chat_id, "⚠️ আপনার বটের সব সেটিং ও ইউজার ডাটা মুছে যাবে। নিশ্চিত?",
+            reply_markup=InlineKeyboardMarkup([[btn("🗑 হ্যাঁ, মুছুন", "yb:delyes", "danger"),
+                                                btn("⬅️ না", "yourbot", None)]]))
+
+    elif act == "yb:delyes":
+        await asyncio.to_thread(yb_kill, uid)
+        shutil.rmtree(_yb_dir(uid), ignore_errors=True)
+        await context.bot.send_message(chat_id, "✅ মুছে ফেলা হয়েছে।")
+
+
+async def yb_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    key = context.user_data.get("yb_wait")
+    if not key:
+        return
+    uid, chat_id = update.effective_user.id, update.effective_chat.id
+    if uid != OWNER_ID and (_adm_cache["maint"] or not adm_is_authed(uid)):
+        context.user_data.pop("yb_wait", None)
+        return
+    val = (update.message.text or "").strip()
+    if key == "pass":
+        try:
+            await update.message.delete()         # গোপন তথ্য চ্যাটে থাকবে না
+        except TelegramError:
+            pass
+
+    cfg, err = yb_load(uid), None
+    if key == "token":
+        if not _YB_TOKEN_RE.match(val):
+            err = "Token এর format ঠিক নেই।"
+        elif val == TOKEN or any(u != uid and yb_load(u).get("token") == val for u in yb_all_ids()):
+            err = "এই token আগে থেকেই ব্যবহার হচ্ছে।"
+        else:
+            try:
+                r = await asyncio.to_thread(requests.get, f"https://api.telegram.org/bot{val}/getMe", timeout=15)
+                data = r.json()
+                if data.get("ok"):
+                    cfg["bot_username"] = data["result"].get("username", "")
+                else:
+                    err = "Telegram এই token গ্রহণ করেনি।"
+            except Exception:
+                err = "Token যাচাই করা যায়নি, আবার পাঠান।"
+    elif key == "admin":
+        if val.isdigit() and 5 <= len(val) <= 15:
+            val = int(val)
+        else:
+            err = "শুধু numeric ID পাঠান।"
+    elif key in ("brand", "mark"):
+        limit = 24 if key == "brand" else 20
+        if not (2 <= len(val) <= limit) or any(c in val for c in "*_`[]<>\n"):
+            err = f"২-{limit} অক্ষর দিন, * _ ` [ ] < > ছাড়া।"
+    elif key == "user" and not (2 <= len(val) <= 32):
+        err = "২-৩২ অক্ষরের username দিন।"
+    elif key == "pass" and not (6 <= len(val) <= 64):
+        err = "৬-৬৪ অক্ষরের password দিন।"
+    elif key == "err":
+        if val == "-":
+            val = ""
+        elif not (2 <= len(val) <= 200) or any(c in val for c in "*_`["):
+            err = "২-২০০ অক্ষর দিন, * _ ` [ ছাড়া।"
+
+    if err:
+        await context.bot.send_message(chat_id, f"❌ {err}")
+    else:
+        context.user_data.pop("yb_wait", None)
+        cfg[key] = val
+        cfg["owner_name"] = update.effective_user.full_name or ""
+        cfg["owner_username"] = update.effective_user.username or ""
+        yb_save(uid, cfg)
+        note = "✅ সেভ হয়েছে।" + (" পরিবর্তন কার্যকর করতে RUN চাপুন।" if yb_running(uid) else "")
+        await yb_show(context, chat_id, uid, note)
+    raise ApplicationHandlerStop
+
+
+async def yb_cancel_wait(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """কমান্ড বা অন্য বাটন চাপলে অপেক্ষমাণ ইনপুট বাতিল।"""
+    q = update.callback_query
+    if q is not None and (q.data or "").startswith(("yb:", "yourbot")):
+        return
+    if q is not None or (update.message and (update.message.text or "").startswith("/")):
+        context.user_data.pop("yb_wait", None)
+
+
+async def yb_watchdog():
+    """বন্ধ হয়ে যাওয়া বট আবার চালু করে (টানা ৫ বার ব্যর্থ হলে থেমে যায়)।"""
+    while True:
+        await asyncio.sleep(60)
+        for uid in yb_all_ids():
+            try:
+                if not yb_load(uid).get("running"):
+                    continue
+                if yb_running(uid):
+                    YB_FAILS.pop(uid, None)
+                    if YB_KEYS.get(uid) != CHART_API_KEY:
+                        await asyncio.to_thread(yb_kill, uid)
+                        yb_spawn(uid)
+                elif YB_FAILS.get(uid, 0) < 5 and yb_count() < YB_MAX:
+                    YB_FAILS[uid] = YB_FAILS.get(uid, 0) + 1
+                    yb_spawn(uid)
+            except Exception as e:
+                logging.warning("YOUR BOT watchdog (%s): %s", uid, e)
+
+
+def yb_start_saved():
+    """মূল বট রিস্টার্ট হলে আগের চালু বটগুলো আবার চালু হবে।"""
+    for uid in yb_all_ids():
+        try:
+            if yb_load(uid).get("running") and yb_count() < YB_MAX:
+                yb_spawn(uid)
+        except Exception as e:
+            logging.warning("YOUR BOT চালু হয়নি (%s): %s", uid, e)
+
+
+def yb_register(app):
+    app.add_handler(TypeHandler(Update, yb_cancel_wait), group=-4)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, yb_text), group=-3)
+    app.add_handler(CallbackQueryHandler(yb_cb, pattern=r"^(yourbot$|yb:)"))
+
+
 def main():
     print(f"✅ BUILD: {BUILD_TAG} (MARKET LIVE এ স্ক্রিনশট চালু)")
     if not TOKEN:
         raise SystemExit("BOT_TOKEN সেট করা নেই। আগে: export BOT_TOKEN='আপনার_টোকেন'")
     if not CHART_API_KEY:
         print("⚠️ CHART_API_KEY সেট করা নেই; API থেকে ডাটা আনা কাজ করবে না।")
-    load_api_key()
+    if not IS_CLONE:
+        load_api_key()
     adm_db()
     print("✅ Admin panel ready — owner এ /admin লিখুন")
     load_removed_emojis()
@@ -5414,6 +5820,8 @@ def main():
     app.add_handler(TypeHandler(Update, adm_gate), group=-2)     # ট্র্যাকিং + মেইনটেনেন্স/ফিচার/ব্রোকার গেট
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.User(OWNER_ID) & ~filters.COMMAND,
                                    adm_capture), group=-1)        # প্যানেলের টেক্সট/মিডিয়া ইনপুট
+    if not IS_CLONE:
+        yb_register(app)
     app.add_handler(CommandHandler('admin', adm_cmd))
     app.add_handler(CallbackQueryHandler(adm_cb, pattern=r'^adm:'))
 
@@ -5424,8 +5832,9 @@ def main():
     app.add_handler(tools_h)
 
     app.add_handler(CommandHandler('myid', cmd_myid))
-    app.add_handler(CommandHandler('setkey', cmd_setkey, filters=filters.UpdateType.MESSAGE))
-    app.add_handler(CommandHandler('mykey', cmd_mykey, filters=filters.UpdateType.MESSAGE))
+    if not IS_CLONE:
+        app.add_handler(CommandHandler('setkey', cmd_setkey, filters=filters.UpdateType.MESSAGE))
+        app.add_handler(CommandHandler('mykey', cmd_mykey, filters=filters.UpdateType.MESSAGE))
     app.add_handler(CommandHandler('setemoji', cmd_setemoji))
     app.add_handler(CommandHandler('done', cmd_done))
     app.add_handler(CommandHandler('emojipack', cmd_emojipack))
@@ -5453,7 +5862,7 @@ def main():
         adm_log_error(context.error, update)
     app.add_error_handler(_on_error)
 
-    print("SWIFT AI Bot is Running with UTC+06:00 Offset & Full API Signals...")
+    print(f"{BRAND} Bot is Running with UTC+06:00 Offset & Full API Signals...")
     app.run_polling(bootstrap_retries=-1)
 
 
