@@ -55,7 +55,7 @@ _CQ.answer = _safe_cq_answer
 # টোকেন এবং সেটিংস
 # টোকেন ও API key কোডে না রেখে environment variable এ রাখুন:
 #   export BOT_TOKEN='...'   export CHART_API_KEY='...'
-TOKEN = os.getenv("BOT_TOKEN", "8142844054:AAHHuOmLZBUSAvezGmWWak0lU0M_FWm1xZY")
+TOKEN = os.getenv("BOT_TOKEN", "8763468036:AAHUAH4_daagz9fmASS_87T74HDNgd77Ofg")
 STB_API_ERROR = os.getenv("API_ERROR_MSG") or "❌ STB API ERROR"
 IS_CLONE = os.getenv("IS_CLONE") == "1"          # YOUR BOT থেকে চালু হওয়া ইউজারের বট
 BRAND = os.getenv("BRAND_NAME") or "SWIFT AI"
