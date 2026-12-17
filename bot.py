@@ -9,6 +9,12 @@ import html
 import json
 import os
 import time
+import threading
+import contextlib
+try:
+    import fcntl            # Linux/Mac
+except ImportError:
+    fcntl = None            # Windows
 from pathlib import Path
 import requests
 import gc
@@ -1002,8 +1008,8 @@ def fetch_candles_by_date(pair_code: str, dates, broker: str):
         raise ValueError("no pro api")
     out = {}
     for d in dates:
-        r = requests.get(url, params={"timeframe": "M1", "pair": normalize_api_pair(pair_code),
-                                      "date": d, "key": CHART_API_KEY}, timeout=30)
+        r = chart_get(url, {"timeframe": "M1", "pair": normalize_api_pair(pair_code),
+                            "date": d}, timeout=30)
         r.raise_for_status()
         p = r.json()
         data = (p.get("data") or p.get("candles")) if isinstance(p, dict) else p
@@ -1044,6 +1050,157 @@ def fetch_candles_for_checker(pair_code: str, count: int, broker: str = DEFAULT_
     raise last_err
 
 
+# =====================================================================
+#  API KEY POOL: একাধিক key একসাথে (প্রতি key মিনিটে ৩০ রিকুয়েস্ট)
+# =====================================================================
+KEY_LIMIT_PER_MIN = 30      # প্রতি key-তে মিনিটে সর্বোচ্চ রিকুয়েস্ট
+KEY_LIFETIME = 24 * 3600    # বটে যোগ করার পর key-র মেয়াদ (সেকেন্ড)
+KEY_MAX_WAIT = 25           # সব key ভর্তি থাকলে সর্বোচ্চ অপেক্ষা (সেকেন্ড)
+# YOUR BOT গুলোও এই একই ফাইল ব্যবহার করে, তাই লিমিট সবার মিলিয়ে গোনা হয়
+KEY_POOL_FILE = os.getenv("KEY_POOL_FILE") or os.path.join(
+    os.getenv("DATA_DIR") or _BASE_DIR, "api_keys.json")
+_pool_lock = threading.Lock()
+_ENV_KEY = CHART_API_KEY    # বটে আগে থেকে সেট করা key
+
+
+def _old_key():
+    """পুল চালুর আগের key (api_key.json বা কোডের key); এর কোনো মেয়াদ নেই।"""
+    try:
+        with open(API_KEY_FILE, encoding="utf-8") as f:
+            return json.load(f).get("key") or _ENV_KEY
+    except (OSError, ValueError):
+        return _ENV_KEY
+
+
+def _expired(k, now):
+    return not k.get("permanent") and now - k["added"] >= KEY_LIFETIME
+
+
+@contextlib.contextmanager
+def _pool_state():
+    """ফাইল লক করে key-র তালিকা পড়ে, কাজ শেষে সেভ করে।"""
+    with _pool_lock, open(KEY_POOL_FILE + ".lock", "w") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(KEY_POOL_FILE, encoding="utf-8") as f:
+                keys = json.load(f)
+        except FileNotFoundError:
+            keys = [_new_key(CHART_API_KEY)] if CHART_API_KEY else []
+        if not IS_CLONE:
+            old = _old_key()
+            for k in keys:
+                if k["key"] == old and not k.get("manual"):
+                    k["permanent"] = True
+        yield keys
+        with open(KEY_POOL_FILE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(keys, f)
+        os.replace(KEY_POOL_FILE + ".tmp", KEY_POOL_FILE)
+
+
+def _new_key(key):
+    return {"key": key, "added": time.time(), "hits": [], "blocked": 0}
+
+
+def pool_add(key):
+    """নতুন key যোগ (আগে থাকলে মেয়াদ রিসেট)। মেয়াদ শেষ key মুছে যায়।"""
+    with _pool_state() as keys:
+        now = time.time()
+        old = next((k for k in keys if k["key"] == key), None)
+        if old and old.get("permanent"):
+            return                              # আগের key যেমন আছে তেমনই থাকবে
+        keys[:] = [k for k in keys if k["key"] != key and not _expired(k, now)]
+        item = _new_key(key)
+        item["manual"] = True
+        if old:
+            item["hits"] = old["hits"]
+        keys.append(item)
+
+
+def pool_remove(number):
+    with _pool_state() as keys:
+        if 1 <= number <= len(keys):
+            keys.pop(number - 1)
+            return True
+        return False
+
+
+def pool_status():
+    with _pool_state() as keys:
+        now = time.time()
+        rows = []
+        for i, k in enumerate(keys, 1):
+            left = KEY_LIFETIME - (now - k["added"])
+            used = sum(1 for t in k["hits"] if now - t < 60)
+            if _expired(k, now):
+                state = "⌛ expired"
+            elif k["blocked"] > now:
+                state = "⛔ paused"
+            elif k.get("permanent"):
+                state = "✅ active"
+            else:
+                state = f"✅ {int(left // 3600)}h {int(left % 3600 // 60)}m left"
+            rows.append(f"{i}. {_mask_key(k['key'])} | {used}/{KEY_LIMIT_PER_MIN} | {state}")
+    return "\n".join(rows) or "No keys. Use /setkey KEY"
+
+
+def _take_key(skip):
+    """সবচেয়ে ফাঁকা সচল key নেয়। (key, 0) অথবা (None, কত সেকেন্ড অপেক্ষা)।"""
+    with _pool_state() as keys:
+        now = time.time()
+        alive = [k for k in keys if k["key"] not in skip
+                 and not _expired(k, now) and k["blocked"] <= now]
+        if not alive:
+            return None, None
+        for k in alive:
+            k["hits"] = [t for t in k["hits"] if now - t < 60]
+        best = min(alive, key=lambda k: len(k["hits"]))
+        if len(best["hits"]) < KEY_LIMIT_PER_MIN:
+            best["hits"].append(now)
+            return best["key"], 0
+        return None, min(k["hits"][0] for k in alive) + 60 - now
+
+
+def _block_key(key, seconds):
+    with _pool_state() as keys:
+        for k in keys:
+            if k["key"] == key:
+                k["blocked"] = time.time() + seconds
+
+
+def chart_get(url, params, timeout=15):
+    """key ঘুরিয়ে ঘুরিয়ে API কল; কোনো key সমস্যা করলে পরেরটা দিয়ে চেষ্টা।"""
+    tried, waited = set(), 0.0
+    while True:
+        key, wait = _take_key(tried)
+        if key is None:
+            if wait is None or waited + wait > KEY_MAX_WAIT:
+                raise ValueError("no API key available (limit/expired)")
+            time.sleep(wait + 0.1)
+            waited += wait + 0.1
+            continue
+        try:
+            r = requests.get(url, params={**params, "key": key}, timeout=timeout)
+        except requests.RequestException as e:    # error লেখায় key ফাঁস না হয়
+            raise ValueError(f"API connection error: {type(e).__name__}") from None
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        err = ""
+        if isinstance(body, dict) and body.get("success") is False:
+            err = f"{body.get('error') or ''} {body.get('message') or ''}".lower()
+        if r.status_code == 429 or re.search(r"rate.?limit|too many|limit (exceeded|reached)", err):
+            _block_key(key, 60)
+        elif r.status_code in (401, 403) or re.search(r"expired|unauthori|(invalid|wrong).{0,10}key", err):
+            _block_key(key, 600)
+        else:
+            if r.status_code >= 400:    # URL-এ key থাকে, তাই error-এ URL রাখা হয় না
+                raise ValueError(f"API HTTP {r.status_code}")
+            return r
+        tried.add(key)
+
+
 # --- API থেকে ক্যান্ডেল ডাটা আনা ---
 def fetch_candles_from_api(pair_code: str, timeframe: str = "M1", count: int = 150, broker: str = DEFAULT_BROKER):
     api_pair = normalize_api_pair(pair_code)
@@ -1051,9 +1208,8 @@ def fetch_candles_from_api(pair_code: str, timeframe: str = "M1", count: int = 1
         "timeframe": timeframe,
         "pair": api_pair,
         "count": count,
-        "key": CHART_API_KEY,
     }
-    resp = requests.get(get_broker(broker)["candles"], params=params, timeout=15)
+    resp = chart_get(get_broker(broker)["candles"], params)
     resp.raise_for_status()
     payload = resp.json()
     if isinstance(payload, dict):
@@ -3500,31 +3656,28 @@ async def cmd_setkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         await say("⚠️ Please use this command in the bot's private chat.")
         return
-    if len(context.args) != 1:
-        await say("Usage: /setkey NEW_API_KEY")
+    if not context.args or any(len(k) < 6 for k in context.args):
+        await say("Usage: /setkey followed by your real API key(s)")
         return
 
-    CHART_API_KEY = context.args[0].strip()    # সাথে সাথে কার্যকর
-    note = ""
-    try:
-        with open(API_KEY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"key": CHART_API_KEY}, f)
-    except OSError as e:
-        logging.warning("api_key.json সেভ করা যায়নি: %s", e)
-        note = "\n⚠️ Could not save to file; you will need to set it again after a restart."
+    for key in context.args:
+        CHART_API_KEY = key.strip()
+        pool_add(CHART_API_KEY)
+    await say(f"🔑 {len(context.args)} key(s) added.\n\n{pool_status()}")
 
-    try:
-        await asyncio.to_thread(fetch_candles_from_api, "EURUSD-OTC", "M1", 5)
-        status = "✅ API test successful."
-    except Exception:
-        status = "❌ API test failed. Check the key and try again."
-    await say(f"🔑 Key updated: {_mask_key(CHART_API_KEY)}\n{status}{note}")
+
+async def cmd_delkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    ok = bool(context.args) and context.args[0].isdigit() and pool_remove(int(context.args[0]))
+    await update.message.reply_text(
+        ("🗑 Removed.\n\n" if ok else "Usage: /delkey NUMBER\n\n") + pool_status())
 
 
 async def cmd_mykey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _owner_only(update):
         return
-    await update.message.reply_text(f"🔑 Current key: {_mask_key(CHART_API_KEY)}")
+    await update.message.reply_text(f"🔑 API keys (used this minute)\n\n{pool_status()}")
 
 
 # =====================================================================
@@ -4558,8 +4711,8 @@ def adm_view_brokers():
 
 
 def adm_view_key():
-    return (f"🔑 API KEY\n{_ADM_LINE}\nCurrent: {_mask_key(CHART_API_KEY or '')}"), _kb([
-        [btn("✏️ Change key", "adm:keyset", "primary"), btn("📡 API Status", "adm:apis", None)],
+    return (f"🔑 API KEY\n{_ADM_LINE}\n{pool_status()}\nRemove: /delkey NUMBER"), _kb([
+        [btn("➕ Add key", "adm:keyset", "primary"), btn("📡 API Status", "adm:apis", None)],
         [btn("⬅️ Back", "adm:ctl", None)]])
 
 
@@ -5083,7 +5236,7 @@ async def adm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await show(adm_view_key())
     if a == "keyset":
         ud["adm_wait"] = {"t": "setkey"}
-        return await show(("🔑 Send the new API key.\n(Your message will be deleted right away.)",
+        return await show(("🔑 Send one or more API keys (separated by space).\n(Your message will be deleted right away.)",
                            _ADM_CANCEL_KB("adm:key")))
     if a == "apis":
         await show(("⏳ Checking all APIs… (up to ~25 seconds)", None))
@@ -5264,24 +5417,14 @@ async def adm_capture(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif t == "setkey":
             ud.pop("adm_wait", None)
             await wipe()
-            key = text.strip()
-            if len(key) < 6 or " " in key:
+            new = text.split()
+            if not new or any(len(k) < 6 for k in new):
                 await say("❌ Invalid key.", _kb([[btn("⬅️ Back", "adm:key", None)]]))
             else:
-                CHART_API_KEY = key
-                note = ""
-                try:
-                    with open(API_KEY_FILE, "w", encoding="utf-8") as f:
-                        json.dump({"key": CHART_API_KEY}, f)
-                except OSError as e:
-                    logging.warning("api_key.json সেভ করা যায়নি: %s", e)
-                    note = "\n⚠️ Could not save to file; set it again after a restart."
-                try:
-                    await asyncio.to_thread(fetch_candles_from_api, "EURUSD-OTC", "M1", 5)
-                    status = "✅ API test successful."
-                except Exception:
-                    status = "❌ API test failed. Check the key."
-                await say(f"🔑 Key updated: {_mask_key(CHART_API_KEY)}\n{status}{note}",
+                for key in new:
+                    CHART_API_KEY = key
+                    pool_add(key)
+                await say(f"🔑 {len(new)} key(s) added.\n\n{pool_status()}",
                           _kb([[btn("📡 API Status", "adm:apis", None), btn("⬅️ Back", "adm:ctl", None)]]))
 
         elif t == "welcome_text":
@@ -5510,7 +5653,8 @@ def yb_spawn(uid):
         "DM_USER": cfg.get("dm") or "",
         "LOGIN_USER": cfg["user"],
         "LOGIN_PASS": cfg["pass"],
-        "CHART_API_KEY": CHART_API_KEY,               # সবসময় মূল বটের key
+        "CHART_API_KEY": CHART_API_KEY,
+        "KEY_POOL_FILE": os.path.abspath(KEY_POOL_FILE),
         "API_ERROR_MSG": cfg.get("err") or "",
     })
     with open(os.path.join(_yb_dir(uid), "bot.log"), "w") as log:
@@ -5849,6 +5993,7 @@ def main():
     if not IS_CLONE:
         app.add_handler(CommandHandler('setkey', cmd_setkey, filters=filters.UpdateType.MESSAGE))
         app.add_handler(CommandHandler('mykey', cmd_mykey, filters=filters.UpdateType.MESSAGE))
+        app.add_handler(CommandHandler('delkey', cmd_delkey, filters=filters.UpdateType.MESSAGE))
     app.add_handler(CommandHandler('setemoji', cmd_setemoji))
     app.add_handler(CommandHandler('done', cmd_done))
     app.add_handler(CommandHandler('emojipack', cmd_emojipack))
