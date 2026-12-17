@@ -73,13 +73,13 @@ CHART_API_KEY = os.getenv("CHART_API_KEY", "API-BBZX-7USF-DQC9-QUQE")
 #   candles = M1 ক্যান্ডেল API, ticks = টিক API, pro = নির্দিষ্ট তারিখের ক্যান্ডেল API (date=YYYY-MM-DD)
 _BT = "https://bangladeshitrader.com"
 BROKERS = {
-    "quotex": {"name": "Quotex", "emoji": "🔷",
+    "quotex": {"name": "Quotex", "emoji": "🤑",
                "candles": f"{_BT}/chart/Qx.php", "ticks": None, "pro": None},
     "binolla": {"name": "Binolla", "emoji": "🟨",
                 "candles": f"{_BT}/binolla/Binolla.php",
                 "ticks": f"{_BT}/binolla/Binolla_ticks.php",
                 "pro": f"{_BT}/binolla/Binollapro.php"},
-    "pocket": {"name": "Pocket Option", "emoji": "🟩",
+    "pocket": {"name": "Pocket Option", "emoji": "2️⃣",
                "candles": f"{_BT}/pocketbroker/PocketBroker.php",
                "ticks": f"{_BT}/pocketbroker/PocketBroker_ticks.php",
                "pro": f"{_BT}/pocketbroker/PocketBrokerpro.php"},
@@ -1144,12 +1144,13 @@ def pool_status():
     return "\n".join(rows) or "No keys. Use /setkey KEY"
 
 
-def _take_key(skip):
+def _take_key(skip, url):
     """সবচেয়ে ফাঁকা সচল key নেয়। (key, 0) অথবা (None, কত সেকেন্ড অপেক্ষা)।"""
     with _pool_state() as keys:
         now = time.time()
         alive = [k for k in keys if k["key"] not in skip
-                 and not _expired(k, now) and k["blocked"] <= now]
+                 and not _expired(k, now) and k["blocked"] <= now
+                 and k.get("bad", {}).get(url, 0) <= now]
         if not alive:
             return None, None
         for k in alive:
@@ -1161,21 +1162,24 @@ def _take_key(skip):
         return None, min(k["hits"][0] for k in alive) + 60 - now
 
 
-def _block_key(key, seconds):
+def _block_key(key, seconds, url=None):
     with _pool_state() as keys:
         for k in keys:
             if k["key"] == key:
-                k["blocked"] = time.time() + seconds
+                if url:
+                    k.setdefault("bad", {})[url] = time.time() + seconds
+                else:
+                    k["blocked"] = time.time() + seconds
 
 
 def chart_get(url, params, timeout=15):
     """key ঘুরিয়ে ঘুরিয়ে API কল; কোনো key সমস্যা করলে পরেরটা দিয়ে চেষ্টা।"""
-    tried, waited = set(), 0.0
+    tried, waited, reason = set(), 0.0, "limit/expired"
     while True:
-        key, wait = _take_key(tried)
+        key, wait = _take_key(tried, url)
         if key is None:
             if wait is None or waited + wait > KEY_MAX_WAIT:
-                raise ValueError("no API key available (limit/expired)")
+                raise ValueError(f"no API key available: {reason}")
             time.sleep(wait + 0.1)
             waited += wait + 0.1
             continue
@@ -1193,7 +1197,8 @@ def chart_get(url, params, timeout=15):
         if r.status_code == 429 or re.search(r"rate.?limit|too many|limit (exceeded|reached)", err):
             _block_key(key, 60)
         elif r.status_code in (401, 403) or re.search(r"expired|unauthori|(invalid|wrong).{0,10}key", err):
-            _block_key(key, 600)
+            _block_key(key, 600, url)
+            reason = (err or f"HTTP {r.status_code}").replace(key, "***")[:100]
         else:
             if r.status_code >= 400:    # URL-এ key থাকে, তাই error-এ URL রাখা হয় না
                 raise ValueError(f"API HTTP {r.status_code}")
@@ -5976,6 +5981,9 @@ def main():
 
     # --- অ্যাডমিন প্যানেল ---
     app.add_handler(TypeHandler(Update, adm_gate), group=-2)     # ট্র্যাকিং + মেইনটেনেন্স/ফিচার/ব্রোকার গেট
+    # ফিচার বাটনে চাপলে আগে ব্রোকার জিজ্ঞেস করবে
+    app.add_handler(CallbackQueryHandler(
+        broker_gate, pattern=rf"^(bk:\w+:)?({'|'.join(BROKER_FEATURES)})$"), group=-1)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.User(OWNER_ID) & ~filters.COMMAND,
                                    adm_capture), group=-1)        # প্যানেলের টেক্সট/মিডিয়া ইনপুট
     if not IS_CLONE:
